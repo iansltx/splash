@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -245,8 +246,12 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
 
 std::vector<std::filesystem::path> NemoChonkModel::findGgufsInDirectory(const std::filesystem::path &path) {
   std::error_code ec;
-  if (std::filesystem::is_regular_file(path, ec))
+  if (std::filesystem::is_regular_file(path, ec)) {
+    static const std::regex splitPart(R"((.*)-\d{5}-of-\d{5}\.gguf)");
+    if (std::regex_match(path.filename().string(), splitPart))
+      return findTargetGgufs(path.parent_path());
     return {path};
+  }
   if (!std::filesystem::is_directory(path, ec))
     throw std::runtime_error("NemoChonk model path does not exist: " + path.string());
   return findTargetGgufs(path);
