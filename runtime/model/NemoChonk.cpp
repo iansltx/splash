@@ -247,9 +247,21 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
 std::vector<std::filesystem::path> NemoChonkModel::findGgufsInDirectory(const std::filesystem::path &path) {
   std::error_code ec;
   if (std::filesystem::is_regular_file(path, ec)) {
-    static const std::regex splitPart(R"((.*)-\d{5}-of-\d{5}\.gguf)");
-    if (std::regex_match(path.filename().string(), splitPart))
-      return findTargetGgufs(path.parent_path());
+    static const std::regex splitPart(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
+    std::smatch match;
+    const std::string filename = path.filename().string();
+    if (std::regex_match(filename, match, splitPart)) {
+      const auto directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+      const auto parts = findTargetGgufs(directory);
+      for (const auto &part : parts) {
+        std::smatch partMatch;
+        const std::string partName = part.filename().string();
+        if (!std::regex_match(partName, partMatch, splitPart) ||
+            partMatch[1].str() != match[1].str())
+          throw std::runtime_error("split GGUF part does not match " + filename);
+      }
+      return parts;
+    }
     return {path};
   }
   if (!std::filesystem::is_directory(path, ec))
