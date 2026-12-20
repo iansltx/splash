@@ -9,6 +9,7 @@
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/GgufTarget.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/ResidentOps.hpp"
 
@@ -242,26 +243,19 @@ NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEna
   return opts;
 }
 
-std::filesystem::path NemoChonkModel::findGgufInDirectory(const std::filesystem::path &path) {
+std::vector<std::filesystem::path> NemoChonkModel::findGgufsInDirectory(const std::filesystem::path &path) {
   std::error_code ec;
-  if (std::filesystem::is_regular_file(path, ec)) return path;
+  if (std::filesystem::is_regular_file(path, ec))
+    return {path};
   if (!std::filesystem::is_directory(path, ec))
     throw std::runtime_error("NemoChonk model path does not exist: " + path.string());
-  std::vector<std::filesystem::path> ggufs;
-  for (const auto &entry : std::filesystem::directory_iterator(path, ec)) {
-    if (entry.is_regular_file(ec) && entry.path().extension() == ".gguf")
-      ggufs.push_back(entry.path());
-  }
-  if (ggufs.empty())
-    throw std::runtime_error("no GGUF file found in " + path.string());
-  std::sort(ggufs.begin(), ggufs.end());
-  return ggufs.front();
+  return findTargetGgufs(path);
 }
 
 bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept {
   try {
-    const auto ggufPath = findGgufInDirectory(targetDir);
-    const OpenGguf open({ggufPath}, SourceContents::Headers);
+    const auto ggufPaths = findGgufsInDirectory(targetDir);
+    const OpenGguf open(ggufPaths, SourceContents::Headers);
     return open.file().metadata().architecture() == "nemochonk";
   } catch (...) {
     return false;
@@ -269,8 +263,8 @@ bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir
 }
 
 void NemoChonkModel::inspect(const std::filesystem::path &targetDir) {
-  const auto ggufPath = findGgufInDirectory(targetDir);
-  const OpenGguf open({ggufPath}, SourceContents::Headers);
+  const auto ggufPaths = findGgufsInDirectory(targetDir);
+  const OpenGguf open(ggufPaths, SourceContents::Headers);
   const GgufFile &file = open.file();
   if (file.metadata().architecture() != "nemochonk")
     throw std::invalid_argument("expected nemochonk GGUF architecture, got: " + file.metadata().architecture());
@@ -300,7 +294,7 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
-  loadWeights(findGgufInDirectory(ggufPath));
+  loadWeights(ggufPath);
   allocateStateAndScratch();
   initAneMixer();
   initAneFfn();
@@ -384,7 +378,7 @@ void NemoChonkModel::restoreAne() {
 }
 
 void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
-  openGguf_ = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{ggufPath});
+  openGguf_ = std::make_unique<OpenGguf>(findGgufsInDirectory(ggufPath));
   const GgufFile &file = openGguf_->file();
   const GgufMetadata &meta = file.metadata();
 
