@@ -829,20 +829,33 @@ def mistral_gguf_target(repo, scratch):
         raise models.ModelError(
             "a Mistral GGUF checkpoint needs a .gguf file and tekken.json"
         )
-    linked = [Path(name).name for name in names]
+    if len(names) != 1:
+        raise models.ModelError("select a single resident Mistral GGUF file")
     target = scratch / "target"
     target.mkdir()
-    for link, part in zip(linked, names, strict=True):
-        with repo.open(part) as stream:
-            header = gguf.Metadata(stream, tensors=True, values=True)
-        (target / link).write_bytes(header.raw)
+    part = names[0]
+    link = Path(part).name
+    with repo.open(part) as stream:
+        header = gguf.Metadata(stream, tensors=True)
+    (target / link).write_bytes(header.raw)
     config = scratch / "tekken.json"
     config.write_bytes(repo.file(tekken).read_bytes())
     family = check_model("mistral", "none", config, headers=target)
-    files = {"tokenizer/tekken.json": tekken}
-    files.update(
-        {f"target/{link}": part for link, part in zip(linked, names, strict=True)}
-    )
+    if header.values["general.architecture"] == "mistral5":
+        from server.tekken import Tekken
+
+        try:
+            vocab = Tekken(config).get_vocab()
+        except (ValueError, KeyError, TypeError) as error:
+            raise models.ModelError(f"invalid Nano tekken.json: {error}") from None
+        tokens = header.values.get("tokenizer.ggml.tokens")
+        if (
+            not isinstance(tokens, list)
+            or len(tokens) != 262144
+            or any(not isinstance(t, str) or vocab.get(t) != i for i, t in enumerate(tokens))
+        ):
+            raise models.ModelError("Mistral 5 GGUF vocabulary differs from tekken.json")
+    files = {"tokenizer/tekken.json": tekken, f"target/{link}": part}
     if "params.json" in repo.files:
         files["target/params.json"] = "params.json"
     return Target("mistral", "none", config, target, family, files)

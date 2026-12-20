@@ -559,6 +559,7 @@ struct BackendAsyncState {
     // wait on it: a command's buffers may be let go under the gate, and
     // letting one go waits on the heartbeat's queue.
     bool tracksSubmission = false;
+    std::atomic<unsigned> residentLoads{0};
     enum class Submission : uint8_t { Idle, Busy, Renew };
     std::atomic<Submission> submission{Submission::Idle};
     // When the last tracked command completed, in AwakeClock nanoseconds,
@@ -2843,6 +2844,8 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         if (impl_->capabilities.isApple7Or8()) {
             impl_->asyncState->tracksSubmission = true;
             busy = [state = impl_->asyncState] {
+                if (state->residentLoads.load(std::memory_order_relaxed))
+                    return Residency::Busy{.inFlight = true, .renew = true, .completed = {}};
                 // In flight first: a command seen done has its completion stored.
                 Residency::Busy now;
                 const auto submission = state->submission.load(std::memory_order_acquire);
@@ -2863,6 +2866,16 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
 }
 
 MetalBackend::~MetalBackend() = default;
+
+void MetalBackend::withResidentLoad(const std::function<void()> &load) {
+    auto &active = impl_->asyncState->residentLoads;
+    active.fetch_add(1, std::memory_order_relaxed);
+    struct Release {
+        std::atomic<unsigned> &active;
+        ~Release() { active.fetch_sub(1, std::memory_order_relaxed); }
+    } release{active};
+    load();
+}
 
 void MetalBackend::stop() noexcept {
     std::lock_guard lock(impl_->asyncState->gateMutex);

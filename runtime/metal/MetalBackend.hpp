@@ -571,6 +571,8 @@ public:
   // from here on is counted, and logged once with its name, function
   // constants and time.
   void beginServing() noexcept;
+  // Keep completed images resident while the loader repacks later layers in short GPU commands.
+  void withResidentLoad(const std::function<void()> &load);
   [[nodiscard]] uint64_t pipelinesCreatedWhileServing() const noexcept;
 
   [[nodiscard]] MetalMemoryStats memoryStats() const noexcept;

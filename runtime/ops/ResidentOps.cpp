@@ -146,35 +146,50 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
                       const ExpertChunks &chunks, const metal::MetalBuffer &routedNorm,
                       const metal::MetalBuffer &normedOut, uint32_t rows, uint32_t tileRows, uint32_t maxTiles,
                       uint32_t latentDim, uint32_t expertFfn, uint32_t experts, uint32_t expertsPerToken,
-                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe) {
+                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe, bool streamed) {
   const uint32_t upCols = expertFfn / GGUF_TILE_COLUMNS;
   const uint32_t dnCols = latentDim / GGUF_TILE_COLUMNS;
 
-  graph.add("moe_gather_rows",
-            {latent, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, scratch.groupedInput},
-            MoeGatherParams{latentDim, expertsPerToken}, {maxTiles, latentDim / 256, 1}, {256, 1, 1});
+  const bool balanced = useMmaMoe && upFmt == GGUF_FMT_MXFP4 && dnFmt == GGUF_FMT_Q2K;
+  const MoeGgufExpertParams up{latentDim, expertFfn, experts, upFmt, upFmt, chunks.floorSlots(), chunks.chunkSlots(), MOE_TILES_ALL};
+  const MoeGgufExpertParams down{expertFfn, latentDim, experts, dnFmt, dnFmt, chunks.floorSlots(), chunks.chunkSlots(), MOE_TILES_ALL};
+  if (balanced && rows == 1) {
+    // Each selected expert has exactly one tile. Match the two and eight K partitions of nemo_decode_expert.
+    graph.add("nemo_decode_up", {latent, scratch.tileDescriptors, slotTable, expertScales, scratch.expertIntermediate},
+              up, {upCols * 2, expertsPerToken, 1}, {GGUF_STAGED_THREADS, 1, 1});
+    graph.addresses(chunks.planes());
+    graph.add("nemo_decode_down", {scratch.expertIntermediate, scratch.tileDescriptors, slotTable, expertScales,
+                                   scratch.expertOutput},
+              down, {dnCols * 8, expertsPerToken, 1}, {GGUF_STAGED_THREADS, 1, 1});
+    graph.addresses(chunks.planes());
+  } else {
+    graph.add("moe_gather_rows",
+              {latent, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, scratch.groupedInput},
+              MoeGatherParams{latentDim, expertsPerToken}, {maxTiles, latentDim / 256, 1}, {256, 1, 1});
 
-  const std::string prefix = (useMmaMoe ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") + std::to_string(tileRows);
-  const std::array<uint32_t, 2> upFmts{upFmt, upFmt};
-  const std::array<uint32_t, 2> dnFmts{dnFmt, dnFmt};
+    const std::string prefix = (useMmaMoe ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") + std::to_string(tileRows);
+    const std::array<uint32_t, 2> upFmts{upFmt, upFmt};
+    const std::array<uint32_t, 2> dnFmts{dnFmt, dnFmt};
 
-  graph.add(prefix + "_up_relu2_s0",
-            {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, slotTable, slotTable, slotTable,
-             scratch.expertIntermediate, slotTable, expertScales},
-            MoeGgufExpertParams{latentDim, expertFfn, experts, upFmt, upFmt, experts, experts, MOE_TILES_ALL},
-            {upCols, maxTiles, 1}, metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)},
-            {GGUF_STAGED_THREADS, 1, 1});
-  graph.specialize(upFmts);
-  graph.addresses(chunks.planes());
+    // With 10 of 512 experts per token, short prefills still have many one- and two-row tiles.
+    // The staged m8 kernel has lower end-to-end TTFT for short streamed prompts on M1 Max.
+    const bool sparse = balanced && rows <= 256 && (!streamed || tileRows == 32);
+    graph.add(prefix + (sparse && tileRows == 32 ? "_up_balanced" : "_up_relu2_s0"),
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, slotTable, slotTable, slotTable,
+               scratch.expertIntermediate, slotTable, expertScales},
+              up, {upCols, maxTiles, 1}, metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)},
+              {GGUF_STAGED_THREADS, 1, 1});
+    graph.specialize(upFmts);
+    graph.addresses(chunks.planes());
 
-  graph.add(prefix + "_down_s0",
-            {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, slotTable, slotTable, slotTable,
-             scratch.expertOutput, slotTable, expertScales},
-            MoeGgufExpertParams{expertFfn, latentDim, experts, dnFmt, dnFmt, experts, experts, MOE_TILES_ALL},
-            {dnCols, maxTiles, 1}, metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)},
-            {GGUF_STAGED_THREADS, 1, 1});
-  graph.specialize(dnFmts);
-  graph.addresses(chunks.planes());
+    graph.add(prefix + (sparse ? "_down_balanced" : "_down_s0"),
+              {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, slotTable, slotTable, slotTable,
+               scratch.expertOutput, slotTable, expertScales},
+              down, {dnCols, maxTiles, 1}, metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)},
+              {GGUF_STAGED_THREADS, 1, 1});
+    graph.specialize(dnFmts);
+    graph.addresses(chunks.planes());
+  }
 
   graph.add("nemo_moe_combine_rmsnorm",
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights, routedNorm, normedOut},

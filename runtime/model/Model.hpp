@@ -988,6 +988,8 @@ public:
   [[nodiscard]] virtual std::unique_ptr<ModelBatchTicket>
   submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
          std::function<void()> completion) = 0;
+  // A model that cannot capture inside a prefill command can snapshot its live lane at the boundary.
+  [[nodiscard]] virtual bool snapshotsAtCommandEndOnly() const noexcept { return false; }
   // Takes the buffers of one cached state for the request's state boundary
   // at `tokens`, which the command reaching it fills
   // (ModelBatchItem::stateCaptures): from the pool, or one admission for

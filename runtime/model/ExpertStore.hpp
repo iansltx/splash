@@ -163,6 +163,13 @@ struct ExpertStoreOptions final {
   uint64_t floorChunkBytes = 0;
 };
 
+// Only the dimensions of the latent experts are used for their store. The
+// Nano router runs on a separate, wider residual and supplies the tiles.
+inline ops::MoeShape latentExpertShape(uint32_t latent, uint32_t intermediate, uint32_t experts, uint32_t top) {
+  return {.hiddenSize = latent, .experts = experts, .expertsPerToken = top, .expertIntermediateSize = intermediate,
+          .router = ops::MoeRouter::SigmoidNormalized, .sharedSlices = 0, .sharedGate = false, .selectionBias = true};
+}
+
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
 public:
   // Allocates the chunks, the staging and the slot tables, and reads the
@@ -193,6 +200,7 @@ public:
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                const std::function<void()> &beside = {}) const override;
+  void addLatentLoad(metal::CommandGraph &graph, const ops::MoeScratch &scratch, uint32_t rows, uint32_t block) const;
   [[nodiscard]] ExpertStoreStats stats() const;
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's
@@ -241,6 +249,8 @@ public:
   [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
 
 private:
+  void encodeLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
+                  const std::function<void()> &beside, const ops::MoeScratch *latent, uint32_t rows) const;
   struct Impl;
   std::shared_ptr<Impl> impl_;
 };

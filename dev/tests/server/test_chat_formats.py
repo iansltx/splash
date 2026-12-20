@@ -2297,7 +2297,7 @@ class ServedFamilyTests(unittest.TestCase):
     def main(self, family):
         runtime = mock.Mock()
         runtime.capabilities = fixtures.engine_ready(131072)
-        tokenizer = object()
+        tokenizer = mock.Mock(spec=["describe", "select"])
         with (
             mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
             fixtures.unprepared_hold(family),
@@ -2305,6 +2305,7 @@ class ServedFamilyTests(unittest.TestCase):
             mock.patch.object(
                 transformers.AutoTokenizer, "from_pretrained", return_value=tokenizer
             ),
+            mock.patch("server.tekken.Tekken", return_value=tokenizer),
             mock.patch.object(api, "validate_tokenizer") as validate,
             mock.patch.object(api, "check_capabilities") as check,
             mock.patch.object(api, "thinking_end_tokens", return_value=None),

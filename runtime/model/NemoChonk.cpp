@@ -5,10 +5,13 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/NemoChonk.h"
 #include "metal/abi/QuantFormat.h"
+#include "model/ExpertStore.hpp"
+#include "model/SsdReaders.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/NemoWeights.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/ResidentOps.hpp"
 
@@ -45,23 +48,6 @@ uint64_t alignUp(uint64_t v, uint64_t align = kAlign) noexcept {
   return (v + align - 1) & ~(align - 1);
 }
 
-uint32_t requireU32(const GgufFile &file, std::string_view key) {
-  if (const auto v = file.metadata().integerValue(key)) return static_cast<uint32_t>(*v);
-  if (const auto arr = file.numericArray(key)) {
-    uint32_t best = 0;
-    for (double d : *arr) {
-      if (d > 0.0) best = std::max(best, static_cast<uint32_t>(d));
-    }
-    if (best > 0) return best;
-  }
-  throw std::runtime_error("missing NemoChonk GGUF key: " + std::string(key));
-}
-
-float requireF32(const GgufMetadata &meta, std::string_view key, float fallback) {
-  const auto v = meta.floatValue(key);
-  return v ? static_cast<float>(*v) : fallback;
-}
-
 gguf::TensorRows makeTensorRows(const GgufFile &file, const GgufTensor &t) {
   gguf::TensorRows r;
   r.name = t.name;
@@ -72,9 +58,7 @@ gguf::TensorRows makeTensorRows(const GgufFile &file, const GgufTensor &t) {
   if (!traits) throw std::runtime_error("unsupported ggml type for " + t.name);
   r.rowBytes = (t.columns() / traits->blockElements) * traits->blockBytes;
   r.file = &file.source(t.file);
-  r.first = 0;
-  r.windows = 1;
-  r.window = 0;
+  r.order = NemoWeights::rowOrder(t.name);
   return r;
 }
 
@@ -102,9 +86,41 @@ struct ImagePacker final {
     const gguf::TensorRows src = makeTensorRows(file, t);
     const uint64_t copyLen = src.rows * src.rowBytes;
     const uint64_t totalLen = std::max(copyLen, reserveBytes);
-    plan.copies.push_back(gguf::Copy{dst, src, gguf::Conversion::None});
+    auto conversion = gguf::Conversion::None;
+    if (t.name.ends_with(".gdp_a_log.weight")) conversion = gguf::Conversion::Decay;
+    if (t.name.ends_with(".idx_weights.weight")) conversion = gguf::Conversion::DequantizeToFloat32;
+    plan.copies.push_back(gguf::Copy{dst, src, conversion});
     cursor += totalLen;
     return {dst, totalLen};
+  }
+
+  CopySlice residual(const NemoWeights &layout, const std::string &name) {
+    const auto &t = layout.require(name);
+    if (!layout.balanced) return addCopy(layout.source, t);
+    // The writer consumes a diagonal 3x3 matrix and the reader consumes probabilities.
+    std::array<float, 3> logits;
+    const auto &source = layout.source.source(t.file);
+    const bool retain = t.name.ends_with("_retain.weight");
+    const uint64_t offset = alignUp(cursor), bytes = (retain ? 3 : 1) * sizeof(logits);
+    cursor = offset + bytes;
+    if (!source.dataOffset()) return {offset, bytes};
+    source.readData(t.offset, {reinterpret_cast<uint8_t *>(logits.data()), sizeof(logits)});
+    const auto values = NemoWeights::residual(t.name, logits);
+    const auto *begin = reinterpret_cast<const uint8_t *>(values.data());
+    plan.fills.push_back({offset, {begin, begin + bytes}});
+    return {offset, bytes};
+  }
+
+  CopySlice convolution(const NemoWeights &layout, const std::string &prefix) {
+    if (!layout.balanced) return addCopy(layout.source, layout.require(prefix + "ssm_conv1d.weight"));
+    const uint64_t start = alignUp(cursor);
+    cursor = start;
+    for (const char *name : {"gdp_q_conv.weight", "gdp_k_conv.weight", "gdp_v_conv.weight"}) {
+      const auto rows = makeTensorRows(layout.source, layout.require(prefix + name));
+      plan.copies.push_back({cursor, rows, gguf::Conversion::None});
+      cursor += rows.rows * rows.rowBytes;
+    }
+    return {start, cursor - start};
   }
 
   RepackSlice addRepack(const GgufFile &file, std::span<const GgufTensor *const> sources, uint32_t paddedRows = 0) {
@@ -154,12 +170,15 @@ struct ImagePacker final {
     return s;
   }
 
-  metal::MetalBuffer finalize(metal::MetalBackend &backend, WeightImages &storage, std::string label) {
+  metal::MetalBuffer finalize(metal::MetalBackend &backend, WeightImages &storage, const GgufFile &file,
+                              std::string label) {
     plan.bytes = alignUp(std::max<uint64_t>(cursor, kAlign), 4096);
     plan.residentBytes = plan.bytes;
     return storage.loadBuffer(std::move(label), plan.bytes,
-                              [&backend, p = std::move(plan)](std::span<uint8_t>, const metal::MetalBuffer &buf) {
+                              [&backend, &file, p = std::move(plan)](std::span<uint8_t>, const metal::MetalBuffer &buf) {
+                                file.source().checkUnchanged();
                                 writeGgufImage(backend, buf, p);
+                                file.source().checkUnchanged();
                               });
   }
 };
@@ -192,7 +211,9 @@ public:
   WeightImages &storage() noexcept { return storage_; }
   const WeightImages &storage() const noexcept { return storage_; }
 
-  bool released() const noexcept override { return storage_.released(); }
+  bool released() const noexcept override {
+    return storage_.released() || (owner_.store_ && owner_.store_->released());
+  }
   bool writing() const noexcept override { return storage_.writing(); }
   void setCompletionNotifier(std::function<void()> notifier) override {
     storage_.setCompletionNotifier(std::move(notifier));
@@ -200,14 +221,16 @@ public:
 
   void release() override {
     owner_.releaseAne();
+    if (owner_.store_) owner_.store_->release();
     storage_.release();
   }
 
   bool restore(const metal::AllocationAdmission &admit) override {
-    if (!storage_.released()) return true;
-    const bool done = storage_.restore(admit);
-    if (done) owner_.restoreAne();
-    return done;
+    if (!released()) return true;
+    if (storage_.released() && !storage_.restore(admit)) return false;
+    if (owner_.store_ && !owner_.store_->restore(admit)) return false;
+    owner_.restoreAne();
+    return true;
   }
 
 private:
@@ -215,28 +238,34 @@ private:
   WeightImages storage_;
 };
 
-uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled) noexcept {
+uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled, NemoWeightBytes weights) noexcept {
   const uint64_t pages = pageCount(context);
   const uint64_t positions = pages * kv::kPageTokens;
   const uint64_t kvBytes = pages * pageBytes();
   const uint64_t scoreBytes = uint64_t{kScoreRows} * positions * sizeof(float);
-  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + kvBytes + scoreBytes;
+  // The calibrated base includes two MXFP4 projections of identical size.
+  const uint64_t routed = weights.storeBytes ? weights.storeBytes : weights.up + weights.down;
+  // Streamed GPU scratch grows by 350 KiB per extra row on Apple7. Round up for allocation padding.
+  const uint64_t extraRows = optionsForServing(context, aneEnabled, weights.storeBytes).maxChunkRows - defaultChunkRows;
+  return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) - 2 * weights.up + routed + kvBytes + scoreBytes +
+         extraRows * (384ULL << 10);
 }
 
-uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept {
+uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept {
   constexpr std::array<uint32_t, 9> kCandidates{
       1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096};
   const uint64_t targetBudget = budgetBytes > kAutoContextReserve ? budgetBytes - kAutoContextReserve : budgetBytes;
   for (uint32_t ctx : kCandidates) {
-    if (requiredBytes(ctx, aneEnabled) <= targetBudget) return ctx;
+    if (requiredBytes(ctx, aneEnabled, weights) <= targetBudget) return ctx;
   }
   return 4096;
 }
 
-NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled) noexcept {
+NemoChonkOptions NemoChonkModel::optionsForServing(uint32_t context, bool aneEnabled, uint64_t expertMemory) noexcept {
   NemoChonkOptions opts;
+  opts.expertMemory = expertMemory;
   opts.maxSeqLen = std::clamp(context, 1u, maximumContext);
-  opts.maxChunkRows = defaultChunkRows;
+  opts.maxChunkRows = expertMemory && !aneEnabled ? streamedChunkRows : defaultChunkRows;
   opts.aneMixer = aneEnabled && !envDisables("SPLASH_ANE_MIXER");
   opts.aneFfn = aneEnabled && !envDisables("SPLASH_ANE_NEMO_FFN");
   return opts;
@@ -254,7 +283,7 @@ std::filesystem::path NemoChonkModel::findGgufInDirectory(const std::filesystem:
   }
   if (ggufs.empty())
     throw std::runtime_error("no GGUF file found in " + path.string());
-  std::sort(ggufs.begin(), ggufs.end());
+  if (ggufs.size() != 1) throw GgufError("expected one resident Nano GGUF in " + path.string());
   return ggufs.front();
 }
 
@@ -262,32 +291,17 @@ bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir
   try {
     const auto ggufPath = findGgufInDirectory(targetDir);
     const OpenGguf open({ggufPath}, SourceContents::Headers);
-    return open.file().metadata().architecture() == "nemochonk";
+    const auto &meta = open.file().metadata();
+    return meta.architecture() == "nemochonk" ||
+           (meta.architecture() == "mistral5" && meta.stringValue("mistral5.variant") == "nano");
   } catch (...) {
     return false;
   }
 }
 
-void NemoChonkModel::inspect(const std::filesystem::path &targetDir) {
-  const auto ggufPath = findGgufInDirectory(targetDir);
-  const OpenGguf open({ggufPath}, SourceContents::Headers);
-  const GgufFile &file = open.file();
-  if (file.metadata().architecture() != "nemochonk")
-    throw std::invalid_argument("expected nemochonk GGUF architecture, got: " + file.metadata().architecture());
-  const uint32_t blocks = requireU32(file, "nemochonk.block_count");
-  const uint32_t vocab = requireU32(file, "nemochonk.vocab_size");
-  if (vocab != vocabulary)
-    throw std::invalid_argument("unexpected NemoChonk vocabulary size: " + std::to_string(vocab));
-  static_cast<void>(file.require("token_embd.weight"));
-  static_cast<void>(file.require("output_norm.weight"));
-  static_cast<void>(file.require("hc_head_read.weight"));
-  static_cast<void>(file.require("output.weight"));
-  for (uint32_t i = 0; i < blocks; ++i) {
-    const std::string p = "blk." + std::to_string(i) + ".";
-    static_cast<void>(file.require(p + "attn_norm.weight"));
-    static_cast<void>(file.require(p + "attn_q.weight"));
-    static_cast<void>(file.require(p + "attn_output.weight"));
-  }
+NemoWeightBytes NemoChonkModel::inspect(const std::filesystem::path &targetDir) {
+  const OpenGguf open({findGgufInDirectory(targetDir)}, SourceContents::Headers);
+  return NemoWeights(open.file()).bytes;
 }
 
 NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesystem::path &ggufPath,
@@ -300,21 +314,42 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
-  loadWeights(findGgufInDirectory(ggufPath));
+  if (options_.planOnly) weightMemory_->release();
+  const auto load = [&] { loadWeights(findGgufInDirectory(ggufPath)); };
+  if (!options_.planOnly && !options_.expertMemory && useMmaMoe_) backend_.withResidentLoad(load);
+  else load();
   allocateStateAndScratch();
-  initAneMixer();
-  initAneFfn();
-  reset();
+  if (!options_.planOnly) {
+    initAneMixer();
+    initAneFfn();
+  }
+  if (options_.planOnly || std::getenv("SPLASH_NANO_MEMORY")) {
+    const auto stats = backend_.refreshMemoryStats();
+    uint64_t planned = globalImage_.sizeBytes();
+    for (const auto &layer : layers_) planned += layer.image.sizeBytes();
+    logLine("Nano bytes shared_source=", payload_.shared, " up=", payload_.up, " down=", payload_.down,
+               " planned_images=", planned, " allocated_images=", weightBytes_, " kv_index=", stateBytes_ - recurrentBytes_, " recurrent=", recurrentBytes_,
+               " scratch=", scratchBytes_, " staging_limit=", 2 * kGgufRepackStagingBytes,
+               " ane=", aneBytes(), " metal_allocated=", stats.allocatedBytes, " metal_peak=",
+               stats.peakAllocatedBytes, " device_peak=", stats.devicePeakAllocatedBytes, " persistent_weight_mmap=0");
+  }
+  if (!options_.planOnly) reset();
 }
 
 NemoChonkModel::~NemoChonkModel() {
   aneFfn_.reset();
   aneMixer_.reset();
   weightMemory_.reset();
+  store_.reset();
   openGguf_.reset();
 }
 
 WeightMemory &NemoChonkModel::weightMemory() noexcept { return *weightMemory_; }
+
+std::optional<ExpertStoreStats> NemoChonkModel::streamedExperts() const {
+  if (store_) return store_->stats();
+  return std::nullopt;
+}
 
 NemoAneStats NemoChonkModel::aneStats() const {
   NemoAneStats stats;
@@ -384,51 +419,30 @@ void NemoChonkModel::restoreAne() {
 }
 
 void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
-  openGguf_ = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{ggufPath});
+  openGguf_ = std::make_shared<OpenGguf>(std::vector<std::filesystem::path>{ggufPath},
+                                          options_.planOnly ? SourceContents::Headers : SourceContents::Files);
   const GgufFile &file = openGguf_->file();
-  const GgufMetadata &meta = file.metadata();
-
-  if (meta.architecture() != "nemochonk")
-    throw std::runtime_error("expected nemochonk GGUF architecture, got: " + meta.architecture());
-
-  config_.blocks = requireU32(file, "nemochonk.block_count");
-  config_.hidden = requireU32(file, "nemochonk.embedding_length");
-  config_.vocab = requireU32(file, "nemochonk.vocab_size");
-  config_.denseFfn = requireU32(file, "nemochonk.feed_forward_length");
-  config_.attnHeads = requireU32(file, "nemochonk.attention.head_count");
-  config_.headDim = requireU32(file, "nemochonk.attention.key_length");
-  config_.idxHeads = requireU32(file, "nemochonk.attention.indexer.head_count");
-  config_.idxDim = requireU32(file, "nemochonk.attention.indexer.key_length");
-  config_.idxTopK = requireU32(file, "nemochonk.attention.indexer.top_k");
-  config_.ssmHeads = requireU32(file, "nemochonk.ssm.group_count");
-  config_.ssmKeyDim = requireU32(file, "nemochonk.ssm.state_size");
-  config_.ssmInner = requireU32(file, "nemochonk.ssm.inner_size");
-  config_.ssmValDim = config_.ssmInner / config_.ssmHeads;
-  config_.ssmConvK = requireU32(file, "nemochonk.ssm.conv_kernel");
-  config_.householder = 3;
-  config_.experts = requireU32(file, "nemochonk.expert_count");
-  config_.expertsPerToken = requireU32(file, "nemochonk.expert_used_count");
-  config_.moeLatent = requireU32(file, "nemochonk.moe_latent_size");
-  config_.rmsEps = requireF32(meta, "nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
-  config_.lnEps = requireF32(meta, "nemochonk.attention.layer_norm_epsilon", 1e-6f);
-  config_.routedScale = requireF32(meta, "nemochonk.expert_weights_scale", 3.16f);
-  config_.reluClamp = 16.0f;
+  const NemoWeights layout(file);
+  config_ = layout.config;
+  payload_ = layout.bytes;
+  StreamedBlocks streamed;
+  if (options_.expertMemory && options_.planOnly)
+    throw std::invalid_argument("streamed experts require a complete GGUF");
 
   // Global weights: token_embd (raw Q8_0 rows), output_norm, hc_head_read, output (repacked Q8_0).
   {
     ImagePacker gp;
-    const GgufTensor &tok = file.require("token_embd.weight");
-    const GgufTensor &outNorm = file.require("output_norm.weight");
-    const GgufTensor &headRead = file.require("hc_head_read.weight");
-    const GgufTensor &lm = file.require("output.weight");
+    const GgufTensor &tok = layout.require("token_embd.weight");
+    const GgufTensor &outNorm = layout.require("output_norm.weight");
+    const GgufTensor &lm = layout.require("output.weight");
 
     const auto tokSlice = gp.addCopy(file, tok);
     const auto outNormSlice = gp.addCopy(file, outNorm);
-    const auto headReadSlice = gp.addCopy(file, headRead);
+    const auto headReadSlice = gp.residual(layout, "hc_head_read.weight");
     const std::array<const GgufTensor *, 1> lmSrc{&lm};
     const auto lmSlice = gp.addRepack(file, lmSrc);
 
-    globalImage_ = gp.finalize(backend_, weightMemory_->storage(), "nemochonk/global");
+    globalImage_ = gp.finalize(backend_, weightMemory_->storage(), file, "nemochonk/global");
     weightBytes_ += globalImage_.allocatedBytes();
 
     const uint32_t tokFmt = gguf_format_of(tok.type);
@@ -457,17 +471,17 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
   for (uint32_t i = 0; i < config_.blocks; ++i) {
     const std::string p = "blk." + std::to_string(i) + ".";
     LayerWeights &l = layers_[i];
-    l.isDsa = file.find(p + "indexer.attn_k.weight") != nullptr;
-    l.hasDenseFfn = file.find(p + "ffn_up.weight") != nullptr;
-    l.hasMoe = file.find(p + "ffn_up_exps.weight") != nullptr;
+    l.isDsa = layout.find(p + "indexer.attn_k.weight") != nullptr;
+    l.hasDenseFfn = layout.find(p + "ffn_up.weight") != nullptr;
+    l.hasMoe = layout.find(p + "ffn_up_exps.weight") != nullptr;
     if (l.isDsa) l.dsaIndex = nextDsa++;
     else l.gdpIndex = nextGdp++;
 
     ImagePacker lp;
-    const auto attnNormS = lp.addCopy(file, file.require(p + "attn_norm.weight"));
-    const auto hcAttnReadS = lp.addCopy(file, file.require(p + "hc_attn_read.weight"));
-    const auto hcAttnWriteS = lp.addCopy(file, file.require(p + "hc_attn_write.weight"));
-    const auto hcAttnMixS = lp.addCopy(file, file.require(p + "hc_attn_mix.weight"));
+    const auto attnNormS = lp.addCopy(file, layout.require(p + "attn_norm.weight"));
+    const auto hcAttnReadS = lp.residual(layout, p + "hc_attn_read.weight");
+    const auto hcAttnWriteS = lp.residual(layout, p + "hc_attn_write.weight");
+    const auto hcAttnMixS = lp.residual(layout, p + "hc_attn_mix.weight");
 
     ImagePacker::RepackSlice qkvgS{}, baS{}, woS{};
     ImagePacker::CopySlice convS{}, ssmAS{}, ssmDtBS{}, ssmNormS{};
@@ -476,55 +490,55 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
     ImagePacker::CopySlice idxProjS{}, idxQNormWS{}, idxQNormBS{}, idxKNormWS{}, idxKNormBS{};
 
     if (!l.isDsa) {
-      const GgufTensor &wq = file.require(p + "attn_q.weight");
-      const GgufTensor &wk = file.require(p + "attn_k.weight");
-      const GgufTensor &wv = file.require(p + "attn_v.weight");
-      const GgufTensor &wg = file.require(p + "attn_gate.weight");
+      const GgufTensor &wq = layout.require(p + "attn_q.weight");
+      const GgufTensor &wk = layout.require(p + "attn_k.weight");
+      const GgufTensor &wv = layout.require(p + "attn_v.weight");
+      const GgufTensor &wg = layout.require(p + "attn_gate.weight");
       const std::array<const GgufTensor *, 4> qkvgSrc{&wq, &wk, &wv, &wg};
       qkvgS = lp.addRepack(file, qkvgSrc);
 
-      const GgufTensor &sb = file.require(p + "ssm_beta.weight");
-      const GgufTensor &sa = file.require(p + "ssm_alpha.weight");
+      const GgufTensor &sb = layout.require(p + "ssm_beta.weight");
+      const GgufTensor &sa = layout.require(p + "ssm_alpha.weight");
       const std::array<const GgufTensor *, 2> baSrc{&sb, &sa};
       const uint32_t baPadded = static_cast<uint32_t>(
           ((sb.rows() + sa.rows() + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS) * QUANT_TILE_ROWS);
       baS = lp.addRepack(file, baSrc, baPadded);
 
-      const GgufTensor &woT = file.require(p + "attn_output.weight");
+      const GgufTensor &woT = layout.require(p + "attn_output.weight");
       const std::array<const GgufTensor *, 1> woSrc{&woT};
       woS = lp.addRepack(file, woSrc);
 
-      convS = lp.addCopy(file, file.require(p + "ssm_conv1d.weight"));
-      ssmAS = lp.addCopy(file, file.require(p + "ssm_a.weight"));
-      ssmDtBS = lp.addCopy(file, file.require(p + "ssm_dt.bias"));
-      ssmNormS = lp.addCopy(file, file.require(p + "ssm_norm.weight"));
+      convS = lp.convolution(layout, p);
+      ssmAS = lp.addCopy(file, layout.require(p + "ssm_a.weight"));
+      ssmDtBS = lp.addCopy(file, layout.require(p + "ssm_dt.bias"));
+      ssmNormS = lp.addCopy(file, layout.require(p + "ssm_norm.weight"));
     } else {
-      const GgufTensor &wq = file.require(p + "attn_q.weight");
-      const GgufTensor &wk = file.require(p + "attn_k.weight");
-      const GgufTensor &wv = file.require(p + "attn_v.weight");
+      const GgufTensor &wq = layout.require(p + "attn_q.weight");
+      const GgufTensor &wk = layout.require(p + "attn_k.weight");
+      const GgufTensor &wv = layout.require(p + "attn_v.weight");
       const std::array<const GgufTensor *, 3> qkvSrc{&wq, &wk, &wv};
       dsaQkvS = lp.addRepack(file, qkvSrc);
 
-      const GgufTensor &woT = file.require(p + "attn_output.weight");
+      const GgufTensor &woT = layout.require(p + "attn_output.weight");
       const std::array<const GgufTensor *, 1> woSrc{&woT};
       dsaWoS = lp.addRepack(file, woSrc);
 
-      const GgufTensor &iqbT = file.require(p + "indexer.attn_q_b.weight");
+      const GgufTensor &iqbT = layout.require(p + "indexer.attn_q_b.weight");
       const std::array<const GgufTensor *, 1> iqbSrc{&iqbT};
       idxQBS = lp.addRepack(file, iqbSrc);
 
-      const GgufTensor &ikT = file.require(p + "indexer.attn_k.weight");
+      const GgufTensor &ikT = layout.require(p + "indexer.attn_k.weight");
       const std::array<const GgufTensor *, 1> ikSrc{&ikT};
       idxKS = lp.addRepack(file, ikSrc);
 
       // Pad indexer.proj from 4 rows to 8 rows for addGgufFloat (requires n % 8 == 0).
-      const GgufTensor &ipT = file.require(p + "indexer.proj.weight");
+      const GgufTensor &ipT = layout.require(p + "indexer.proj.weight");
       idxProjS = lp.addCopy(file, ipT, uint64_t{8} * config_.hidden * sizeof(float));
 
-      idxQNormWS = lp.addCopy(file, file.require(p + "indexer.q_norm.weight"));
-      idxQNormBS = lp.addCopy(file, file.require(p + "indexer.q_norm.bias"));
-      idxKNormWS = lp.addCopy(file, file.require(p + "indexer.k_norm.weight"));
-      idxKNormBS = lp.addCopy(file, file.require(p + "indexer.k_norm.bias"));
+      idxQNormWS = lp.addCopy(file, layout.require(p + "indexer.q_norm.weight"));
+      idxQNormBS = lp.addCopy(file, layout.require(p + "indexer.q_norm.bias"));
+      idxKNormWS = lp.addCopy(file, layout.require(p + "indexer.k_norm.weight"));
+      idxKNormBS = lp.addCopy(file, layout.require(p + "indexer.k_norm.bias"));
     }
 
     ImagePacker::CopySlice ffnNormS{}, hcFfnReadS{}, hcFfnWriteS{}, hcFfnMixS{};
@@ -533,34 +547,33 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
     ImagePacker::RepackSlice latDownS{}, latUpS{}, shUpS{}, shDownS{}, upExpsS{}, downExpsS{};
 
     if (l.hasDenseFfn || l.hasMoe) {
-      ffnNormS = lp.addCopy(file, file.require(p + "ffn_norm.weight"));
-      hcFfnReadS = lp.addCopy(file, file.require(p + "hc_ffn_read.weight"));
-      hcFfnWriteS = lp.addCopy(file, file.require(p + "hc_ffn_write.weight"));
-      hcFfnMixS = lp.addCopy(file, file.require(p + "hc_ffn_mix.weight"));
+      ffnNormS = lp.addCopy(file, layout.require(p + "ffn_norm.weight"));
+      hcFfnReadS = lp.residual(layout, p + "hc_ffn_read.weight");
+      hcFfnWriteS = lp.residual(layout, p + "hc_ffn_write.weight");
+      hcFfnMixS = lp.residual(layout, p + "hc_ffn_mix.weight");
     }
 
     if (l.hasDenseFfn) {
-      const GgufTensor &upT = file.require(p + "ffn_up.weight");
-      const GgufTensor &dnT = file.require(p + "ffn_down.weight");
+      const GgufTensor &upT = layout.require(p + "ffn_up.weight");
+      const GgufTensor &dnT = layout.require(p + "ffn_down.weight");
       const std::array<const GgufTensor *, 1> upSrc{&upT}, dnSrc{&dnT};
       ffnUpS = lp.addRepack(file, upSrc);
       ffnDownS = lp.addRepack(file, dnSrc);
     }
 
     if (l.hasMoe) {
-      hcMoeReadS = lp.addCopy(file, file.require(p + "hc_moe_read.weight"));
-      preExpNormS = lp.addCopy(file, file.require(p + "ffn_pre_exp_norm.weight"));
-      routedNormS = lp.addCopy(file, file.require(p + "ffn_routed_norm.weight"));
-      expProbsBS = lp.addCopy(file, file.require(p + "exp_probs_b.bias"));
-      routerS = lp.addCopy(file, file.require(p + "ffn_gate_inp.weight"));
+      hcMoeReadS = lp.residual(layout, p + "hc_moe_read.weight");
+      preExpNormS = lp.addCopy(file, layout.require(p + "ffn_pre_exp_norm.weight"));
+      routedNormS = lp.addCopy(file, layout.require(p + "ffn_routed_norm.weight"));
+      expProbsBS = lp.addCopy(file, layout.require(p + "exp_probs_b.bias"));
+      routerS = lp.addCopy(file, layout.require(p + "ffn_gate_inp.weight"));
 
-      const GgufTensor &ldT = file.require(p + "ffn_latent_down.weight");
-      const GgufTensor &luT = file.require(p + "ffn_latent_up.weight");
-      const GgufTensor &suT = file.require(p + "ffn_up_shexp.weight");
-      const GgufTensor &sdT = file.require(p + "ffn_down_shexp.weight");
-      const GgufTensor &ueT = file.require(p + "ffn_up_exps.weight");
-      const GgufTensor &deT = file.require(p + "ffn_down_exps.weight");
-      if (!config_.moeExpertFfn) config_.moeExpertFfn = static_cast<uint32_t>(ueT.dims.at(1));
+      const GgufTensor &ldT = layout.require(p + "ffn_latent_down.weight");
+      const GgufTensor &luT = layout.require(p + "ffn_latent_up.weight");
+      const GgufTensor &suT = layout.require(p + "ffn_up_shexp.weight");
+      const GgufTensor &sdT = layout.require(p + "ffn_down_shexp.weight");
+      const GgufTensor &ueT = layout.require(p + "ffn_up_exps.weight");
+      const GgufTensor &deT = layout.require(p + "ffn_down_exps.weight");
 
       const std::array<const GgufTensor *, 1> ldSrc{&ldT}, luSrc{&luT}, suSrc{&suT}, sdSrc{&sdT},
           ueSrc{&ueT}, deSrc{&deT};
@@ -568,11 +581,22 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
       latUpS = lp.addRepack(file, luSrc);
       shUpS = lp.addRepack(file, suSrc);
       shDownS = lp.addRepack(file, sdSrc);
-      upExpsS = lp.addRepack(file, ueSrc);
-      downExpsS = lp.addRepack(file, deSrc);
+      if (options_.expertMemory) {
+        l.streamBlock = static_cast<uint32_t>(streamed.blocks.size());
+        auto &pair = streamed.blocks.emplace_back();
+        pair.ungated = true;
+        const auto projection = [&](const GgufTensor &t) {
+          return gguf::Repack{gguf_format_of(t.type), t.rows(), t.columns(), 0, 0, 0, {makeTensorRows(file, t)}};
+        };
+        pair.projections[1] = projection(ueT);
+        pair.projections[2] = projection(deT);
+      } else {
+        upExpsS = lp.addRepack(file, ueSrc);
+        downExpsS = lp.addRepack(file, deSrc);
+      }
     }
 
-    l.image = lp.finalize(backend_, weightMemory_->storage(), "nemochonk/layer-" + std::to_string(i));
+    l.image = lp.finalize(backend_, weightMemory_->storage(), file, "nemochonk/layer-" + std::to_string(i));
     weightBytes_ += l.image.allocatedBytes();
 
     const auto viewC = [&](const ImagePacker::CopySlice &s) {
@@ -623,6 +647,7 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
       l.latentUp = projectionOf(backend_, l.image, latUpS);
       l.sharedUp = projectionOf(backend_, l.image, shUpS);
       l.sharedDown = projectionOf(backend_, l.image, shDownS);
+      if (options_.expertMemory) continue;
       l.routedUp = segmentOf(backend_, l.image, upExpsS);
       l.routedDown = segmentOf(backend_, l.image, downExpsS);
 
@@ -636,6 +661,28 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
     }
   }
 
+  if (options_.expertMemory) {
+    streamed.sources = openGguf_;
+    streamed.checks.emplace_back([source = openGguf_] { source->checkUnchanged(); });
+    const auto shape = latentExpertShape(config_.moeLatent, config_.moeExpertFfn,
+                                         config_.experts, config_.expertsPerToken);
+    const ExpertStoreOptions opts{.memoryBytes = options_.expertMemory, .floorBytes = options_.expertMemory,
+                                  .readers = std::make_shared<SsdReaders>(kSsdReaders),
+                                  .floorChunkBytes = useMmaMoe_ ? kExpertElasticChunkBytes : 0};
+    store_ = std::make_unique<ExpertStore>(backend_, std::move(streamed), shape, opts);
+    for (auto &l : layers_) {
+      if (!l.hasMoe) continue;
+      ops::BlockMoeWeights cached;
+      store_->bind(l.streamBlock, cached);
+      l.routedUp = cached.up.routed;
+      l.routedDown = cached.down.routed;
+      l.expertChunks = cached.chunks;
+      l.loadSlots = cached.loadSlotTable;
+    }
+    const auto stats = store_->stats();
+    logLine("Nano SSD experts: ", stats.slots, " slots for ", stats.experts,
+            " experts, arena=", stats.arenaBytes, " staging=", stats.stagingBytes);
+  }
   gdpStates_.resize(nextGdp);
   dsaStates_.resize(nextDsa);
 }
@@ -664,27 +711,22 @@ void NemoChonkModel::allocateStateAndScratch() {
                                             config_.ssmKeyDim * sizeof(float),
                                         "nemochonk/gdp-ssm-state-" + std::to_string(i));
   }
-  const auto allocKv = [&](uint64_t bytes, std::string label) {
-    // Release KV buffers alongside weights when idle; every visible row is
-    // overwritten by the next request before it is read.
-    metal::MetalBuffer b = weightMemory_->storage().loadBuffer(
-        std::move(label), bytes, [](std::span<uint8_t>, const metal::MetalBuffer &) {});
-    stateBytes_ += b.allocatedBytes();
-    return b;
-  };
+  recurrentBytes_ = stateBytes_;
+  // The scheduler can deduplicate a recomputed page against an older prefix
+  // even after idle release. Keep KV and index pages for the lifetime of the pool.
   for (size_t i = 0; i < dsaStates_.size(); ++i) {
     const uint64_t kvBlocks = config_.headDim / 128u;
-    dsaStates_[i].kCache = allocKv(uint64_t{totalPositions_} * config_.headDim,
+    dsaStates_[i].kCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-k-cache-" + std::to_string(i));
-    dsaStates_[i].kScales = allocKv(uint64_t{totalPositions_} * kvBlocks,
+    dsaStates_[i].kScales = allocState(uint64_t{totalPositions_} * kvBlocks,
                                     "nemochonk/dsa-k-scales-" + std::to_string(i));
-    dsaStates_[i].vCache = allocKv(uint64_t{totalPositions_} * config_.headDim,
+    dsaStates_[i].vCache = allocState(uint64_t{totalPositions_} * config_.headDim,
                                    "nemochonk/dsa-v-cache-" + std::to_string(i));
-    dsaStates_[i].vScales = allocKv(uint64_t{totalPositions_} * kvBlocks,
+    dsaStates_[i].vScales = allocState(uint64_t{totalPositions_} * kvBlocks,
                                     "nemochonk/dsa-v-scales-" + std::to_string(i));
-    dsaStates_[i].ikCache = allocKv(uint64_t{totalPositions_} * config_.idxDim,
+    dsaStates_[i].ikCache = allocState(uint64_t{totalPositions_} * config_.idxDim,
                                     "nemochonk/dsa-ik-cache-" + std::to_string(i));
-    dsaStates_[i].ikScales = allocKv(uint64_t{totalPositions_},
+    dsaStates_[i].ikScales = allocState(uint64_t{totalPositions_},
                                      "nemochonk/dsa-ik-scales-" + std::to_string(i));
   }
 
@@ -893,10 +935,12 @@ void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeigh
       MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
 
   addLinear(graph, shortcutOut_, l.latentDown, moeLatent_, rows);
-  ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, l.expertChunks,
+  if (store_) store_->addLatentLoad(graph, moeScratch_, rows, l.streamBlock);
+  ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, store_ ? l.loadSlots : slotTable_,
+                                  expertScales_, l.expertChunks,
                                   l.ffnRoutedNorm, moeNormed_, rows, tileRows, maxTiles, config_.moeLatent,
                                   config_.moeExpertFfn, config_.experts, config_.expertsPerToken, l.routedUp.formatId,
-                                  l.routedDown.formatId, config_.rmsEps, useMmaMoe_);
+                                  l.routedDown.formatId, config_.rmsEps, useMmaMoe_, bool(store_));
   addLinear(graph, moeNormed_, l.latentUp, routedOut_, rows);
 }
 
@@ -909,6 +953,41 @@ void NemoChonkModel::reset() {
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = 0;
+}
+
+// The engine already owns the matching DSA pages. A checkpoint needs only GDP's FP32 histories.
+void NemoChonkModel::copyRecurrent(const metal::MetalBuffer &saved, bool restore) {
+  auto *cursor = static_cast<uint8_t *>(saved.contents());
+  const auto copy = [&](const metal::MetalBuffer &part) {
+    if (restore) std::memcpy(part.contents(), cursor, part.sizeBytes());
+    else std::memcpy(cursor, part.contents(), part.sizeBytes());
+    cursor += part.sizeBytes();
+  };
+  for (const GdpState &layer : gdpStates_) {
+    copy(layer.convState);
+    copy(layer.ssmState);
+  }
+}
+
+metal::MetalBuffer NemoChonkModel::allocateRecurrent(const metal::AllocationAdmission &admit) {
+  metal::MetalBuffer saved;
+  if (!admit || !admit(recurrentBytes_, [&] {
+        saved = backend_.allocateBuffer(recurrentBytes_, metal::BufferStorage::Shared, "nemochonk/cached-gdp");
+      })) return {};
+  return saved;
+}
+
+void NemoChonkModel::saveRecurrent(const metal::MetalBuffer &saved) {
+  if (!saved || saved.sizeBytes() != recurrentBytes_)
+    throw std::logic_error("invalid Nano recurrent buffer");
+  copyRecurrent(saved, false);
+}
+
+void NemoChonkModel::restoreRecurrent(const metal::MetalBuffer &saved, uint32_t boundary) {
+  if (!boundary || boundary >= options_.maxSeqLen || !saved || saved.sizeBytes() != recurrentBytes_)
+    throw std::logic_error("invalid Nano recurrent checkpoint");
+  copyRecurrent(saved, true);
+  position_ = boundary;
 }
 
 void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {

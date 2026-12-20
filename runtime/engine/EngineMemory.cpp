@@ -930,6 +930,7 @@ ClaimSpec Engine::stateClaim(const Request &active, StateClass kind, bool supers
 
 Engine::Reservation Engine::reserveCapture(Request &active, StateClass kind, uint32_t tokens,
                                            bool followsCheckpoint, bool supersedes) {
+  if (model_.snapshotsAtCommandEndOnly()) return {.buffers = {}, .fromLane = true};
   const uint64_t id = active.request.id;
   // The lane's checkpoint is its recovery point until a state that retires
   // it is published after a completed command (a cancelled, expired or

@@ -106,8 +106,8 @@ class UpstreamTest(unittest.TestCase):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
 
-    def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+    def test_each_external_draft_has_its_own_repository(self):
+        repos = [family.draft_repo for family in families.FAMILIES if family.draft_repo]
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
@@ -247,6 +247,9 @@ class UpstreamTest(unittest.TestCase):
         # The engine's check (its model-check command), with and without the
         # draft, of each family's MLX checkpoint (Inkling 2's release's).
         for family in families.FAMILIES:
+            if family.draft_repo is None:
+                self.assertEqual(family.name, "NemoChonk-Nano-95B-A7B")
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"

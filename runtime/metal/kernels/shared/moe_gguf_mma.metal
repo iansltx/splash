@@ -144,7 +144,7 @@ template <ushort Rows, class Body> inline void moe_mma_live_rows(uint rows, Body
 
 // The down pass: projection 2 of the tiles' experts over the intermediate into bf16 outputs. Threadgroup (x, y)
 // computes 64 columns of tile y of the pass's range, two simdgroups of 32 columns each.
-template <ushort Rows, uint Shared>
+template <ushort Rows, uint Shared, bool Balanced = false>
 kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                      device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                      device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -174,9 +174,11 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
   // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
   // staged MMA.
-  if (kMmaMoeColumnTiles && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
+  // Balanced's down pass has Q2_K alone. Reuse the column walk without a pair table.
+  using ColumnFormat = conditional_t<Balanced, FmtQ2K, FmtQ20>;
+  if (kMmaMoeColumnTiles && moe_column_tile(tiles, t) && s.format == ColumnFormat::Id) {
     float sums[GGUF_COLUMN_ROWS];
-    column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
+    column_dot<ColumnFormat, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
                                              p.input_size / 32, tl, sums);
     for (uint row = 0; row < tile.rows; ++row)
       output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
@@ -229,15 +231,51 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMm
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
 
+template [[host_name("moe_expert_gguf_mma_m8_down_balanced")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0, true>;
+template [[host_name("moe_expert_gguf_mma_m32_down_balanced")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0, true>;
+
 inline bfloat nemo_clamped_relu2(float v) {
   const float c = 16.0f * precise::tanh(v * (1.0f / 16.0f));
   const float r = max(0.0f, c);
   return bfloat(r * r);
 }
 
+// A decode row selects distinct experts. Read its latent input directly and split each
+// dot product across lanes, so the 768-column down pass keeps more SIMD groups busy.
+template <class F, uint Parts, bool Up>
+kernel void nemo_decode_expert(device const bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                               device const uint *slots [[buffer(2)]], device const float *scales [[buffer(3)]],
+                               device bfloat *output [[buffer(4)]], constant MoeGgufExpertParams &p [[buffer(5)]],
+                               constant ulong *chunks [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  static_assert(GGUF_STAGED_THREADS == GGUF_TILE_COLUMNS);
+  constexpr uint projection = Up ? 1 : 2, width = 32 / Parts;
+  const MoeTileDescriptor tile = tiles[group.y];
+  const auto s = moe_gguf_segment<0>(tile.expert, p.experts, p.input_size, p.output_size, F::Id, F::Id,
+                                    slots, chunks, p.floor_slots, p.chunk_slots, projection, nullptr, nullptr, nullptr);
+  threadgroup half2 tl[kQuantPairTableEntries];
+  quant_pair_table<F>(tl, tid, GGUF_STAGED_THREADS);
+  const uint column = (group.x * GGUF_STAGED_THREADS + tid - lane) / Parts + lane % width;
+  const uint part = lane / width, groups = p.input_size / 32;
+  const auto x = Up ? input : input + ulong(tile.first_row) * p.input_size;
+  float v[1];
+  column_dot<F, 1, true>(x, 1, p.input_size, s.w0, s.w1, s.meta, column, part * groups / Parts,
+                         (part + 1) * groups / Parts, tl, v);
+  for (uint delta = 16; delta >= width; delta /= 2) v[0] += simd_shuffle_down(v[0], delta);
+  if (lane < width) {
+    const float y = v[0] * moe_expert_scale(scales, tile.expert, p.experts, projection);
+    output[ulong(tile.first_row) * p.output_size + column] = Up ? nemo_clamped_relu2(y) : bfloat(y);
+  }
+}
+using NemoDecodeExpert = void(device const bfloat *, device const MoeTileDescriptor *, device const uint *,
+                              device const float *, device bfloat *, constant MoeGgufExpertParams &,
+                              constant ulong *, uint2, uint, uint);
+template [[host_name("nemo_decode_up")]] kernel NemoDecodeExpert nemo_decode_expert<FmtMXFP4, 2, true>;
+template [[host_name("nemo_decode_down")]] kernel NemoDecodeExpert nemo_decode_expert<FmtQ2K, 8, false>;
+
 // Single-projection up pass with tanh-clamped squared ReLU (scale=16) for NemoChonk MoE.
 // Uses the same 64-column MMA / column-tile dispatch as moe_expert_gguf_mma_down (projection 1).
-template <ushort Rows, uint Shared>
+template <ushort Rows, uint Shared, ushort ColumnRows = Rows>
 kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                          device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                          device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -259,10 +297,10 @@ kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], dev
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
   const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
-  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
-      moe_mma_grid_column_format<Rows>(s.format)) {
+  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<ColumnRows, 2>() && moe_column_tile(tiles, t) &&
+      moe_mma_grid_column_format<ColumnRows>(s.format)) {
     float sums[GGUF_COLUMN_ROWS];
-    moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
+    moe_mma_grid_column<ColumnRows, 2>(s.format, [&](auto f) {
       quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
       column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
                                                            tile.rows, p.input_size, s.w0, s.w1, s.meta,
@@ -291,6 +329,8 @@ kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], dev
 }
 template [[host_name("moe_expert_gguf_mma_m8_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<32, 0>;
+// Short Balanced prefills still have many one- or two-row experts even on the 32-row grid.
+template [[host_name("moe_expert_gguf_mma_m32_up_balanced")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<32, 0, 8>;
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),
 // threadgroup (x, y) a gate and an up simdgroup on the same 32 columns of tile y of the pass's range. The gate

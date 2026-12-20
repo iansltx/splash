@@ -816,7 +816,8 @@ SERVE_OPTIONS = (
             "off, loads them all (default: auto, which loads them all where "
             "memory holds them, and otherwise gives them what the context "
             "leaves, giving back down to their floor while requests need it; "
-            "see streamed experts)",
+            "see streamed experts). Nano keeps experts resident on auto or off. "
+            "Set an explicit size to stream Nano experts.",
         ),
         engine=EngineArgument("--expert-memory"),
         needs="experts",
@@ -1450,7 +1451,6 @@ def check_serve_arguments(parser, args):
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-concurrent-requests": 1,
     "--max-cache-disk": 0,
-    "--expert-memory": "off",
     "--kv-format": "bf16",
     "--activations": "bf16",
     "--verify-rows": "all",

@@ -4,6 +4,7 @@
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -21,11 +22,14 @@ public:
   static constexpr uint32_t maximumContext = NemoChonkModel::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonkModel::vocabulary;
 
-  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept {
-    return NemoChonkModel::requiredBytes(context, aneEnabled);
+  static NemoWeightBytes inspect(const std::filesystem::path &directory) {
+    return NemoChonkModel::inspect(directory);
   }
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept {
-    return NemoChonkModel::autoContext(budgetBytes, aneEnabled);
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled, NemoWeightBytes weights) noexcept {
+    return NemoChonkModel::requiredBytes(context, aneEnabled, weights);
+  }
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled, NemoWeightBytes weights) noexcept {
+    return NemoChonkModel::autoContext(budgetBytes, aneEnabled, weights);
   }
   [[nodiscard]] static bool aneRequested(bool neuralEngine) noexcept {
     const NemoChonkOptions opts = NemoChonkModel::optionsForServing(1, neuralEngine);
@@ -33,8 +37,9 @@ public:
   }
 
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  bool aneEnabled);
+                  bool aneEnabled, uint64_t expertMemory = 0, metal::AllocationAdmission admit = {});
   ~ResidentDecoder() override;
+  void reserveReplayStates();
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t pass,
@@ -49,7 +54,8 @@ public:
                                              std::function<void()>) override;
   void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
   std::shared_ptr<StateReservation> reserveState(uint64_t, uint32_t, metal::AllocationFailure &) override { return {}; }
-  std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
+  bool snapshotsAtCommandEndOnly() const noexcept override { return bool(admit_); }
+  std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
@@ -57,6 +63,7 @@ public:
                                            std::function<void()> completion) override;
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
+  [[nodiscard]] std::optional<ExpertStoreStats> streamedExperts() const { return model_.streamedExperts(); }
   [[nodiscard]] NemoAneStats aneStats() const { return model_.aneStats(); }
   [[nodiscard]] WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
 
@@ -70,10 +77,13 @@ public:
 
 private:
   struct Sequence;
+  struct NanoState;
   ModelTelemetry telemetry_;
   uint32_t pages_ = 0;
   bool allocated_ = false;
   NemoChonkModel model_;
+  metal::AllocationAdmission admit_;
+  std::array<std::shared_ptr<NanoState>, 2> replay_;
   std::optional<uint64_t> active_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

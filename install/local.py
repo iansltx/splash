@@ -320,6 +320,15 @@ def _inspect(target, mmproj, language_only, scratch):
                 "it is not a GGUF file; a target is a GGUF file or a model directory"
             )
         directory, names = target.parent, _split_parts(target)
+        if len(names) == 1 and (directory / "tekken.json").is_file():
+            with target.open("rb") as stream:
+                arch = upstream.gguf.Metadata(stream).values.get("general.architecture")
+            if arch in ("mistral5", "nemochonk"):
+                if mmproj:
+                    raise ModelError("a resident Mistral GGUF target takes no vision projector")
+                files = {name: directory / name for name in (target.name, "tekken.json")}
+                repo = hub.Repository.local_files(str(target), files)
+                return repo, upstream.mistral_gguf_target(repo, scratch)
     else:
         raise ModelError("it does not exist")
     files = {name: directory / name for name in names}

@@ -18,7 +18,6 @@ UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
         "--max-concurrent-requests",
         "--max-cache-disk",
-        "--expert-memory",
         "--kv-format",
         "--activations",
         "--verify-rows",

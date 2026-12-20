@@ -1718,7 +1718,8 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     if (targetFormat == "mistral") {
       if (draft || visionFormat != "none" || !targetHeaders)
         throw std::invalid_argument("expected a resident Mistral GGUF target without an external draft");
-      NemoChonkModel::inspect(*targetHeaders);
+      const auto bytes = NemoChonkModel::inspect(*targetHeaders).total();
+      if (weights) *weights = gguf::WeightModes{bytes, bytes, false};
       return NemoChonkModel::family;
     }
     NSDictionary *target = readObject(config, "upstream model config");

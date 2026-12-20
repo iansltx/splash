@@ -230,6 +230,7 @@ struct Repack {
 // section, whose rows the store reads an expert at a time.
 struct StreamedExperts {
   std::array<Repack, 3> projections; // gate, up, down
+  bool ungated = false; // Nano has only up and down, with no bytes for gate.
   // oQh has no GGUF repack. Gate and up are slices of one source.
   std::array<OqhSection, 3> trellis{};
 };

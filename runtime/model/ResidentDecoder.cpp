@@ -12,7 +12,6 @@
 namespace splash::model {
 namespace {
 
-constexpr uint32_t kRows = NemoChonkModel::defaultChunkRows;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
 class Step final : public ModelBatchTicket {
@@ -55,6 +54,12 @@ public:
 };
 
 } // namespace
+
+struct ResidentDecoder::NanoState final : CompositeState {
+  metal::MetalBuffer history;
+  uint32_t boundary = 0;
+  uint64_t bytes() const noexcept override { return history.allocatedBytes(); }
+};
 
 struct ResidentDecoder::Sequence final {
   explicit Sequence(const ModelRequest &request)
@@ -201,11 +206,22 @@ struct ResidentDecoder::Sequence final {
 };
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 bool aneEnabled)
+                                 bool aneEnabled, uint64_t expertMemory, metal::AllocationAdmission admit)
     : pages_(NemoChonkModel::pageCount(context)),
-      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled)) {}
+      model_(backend, directory, NemoChonkModel::optionsForServing(context, aneEnabled, expertMemory)),
+      admit_(std::move(admit)) {}
 
 ResidentDecoder::~ResidentDecoder() = default;
+
+void ResidentDecoder::reserveReplayStates() {
+  // A single lane can still hold its previous prefix while publishing the next.
+  for (auto &slot : replay_) {
+    auto history = model_.allocateRecurrent(admit_);
+    if (!history) break;
+    slot = std::make_shared<NanoState>();
+    slot->history = std::move(history);
+  }
+}
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
   return form == kv::PageForm::Full ? NemoChonkModel::pageBytes() : 0;
@@ -233,7 +249,7 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = 1};
+  return {.commandRows = model_.options().maxChunkRows, .lanes = 1};
 }
 
 CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uint32_t, uint32_t) const {
@@ -249,9 +265,9 @@ CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uin
 }
 
 uint32_t ResidentDecoder::prefillCommandBuffers() const noexcept {
-  // ANE offload splits each prefill chunk into >100 short hostBeside command buffers;
-  // GPU-only 512-row chunks run in ~1.1s, well within the display-stall budget.
-  return (model_.aneMixer() || model_.aneFfn()) ? 8u : 2u;
+  // Each streamed layer splits the command at expert pickup. Allow for the longer initial dense block.
+  if (model_.aneMixer() || model_.aneFfn()) return 8u;
+  return model_.options().expertMemory ? 4u : 2u;
 }
 
 uint32_t ResidentDecoder::prefillTailAlignment() const noexcept {
@@ -285,9 +301,35 @@ void ResidentDecoder::end(uint64_t id) {
   sequences_.erase(id);
 }
 
-std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
+std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
+  if (active_ != id) throw std::logic_error("unknown resident sequence");
+  // A cached or leased state must stay immutable until the engine drops its last reference.
+  std::shared_ptr<NanoState> state;
+  for (const auto &slot : replay_) {
+    if (slot.use_count() == 1) {
+      state = slot;
+      break;
+    }
+  }
+  if (!state) {
+    auto history = model_.allocateRecurrent(admit_);
+    if (!history) return {};
+    state = std::make_shared<NanoState>();
+    state->history = std::move(history);
+  }
+  model_.saveRecurrent(state->history);
+  state->boundary = model_.length();
+  return state;
+}
+
+std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
+                                                            std::shared_ptr<const CompositeState> state,
                                                             bool, std::function<void()>) {
-  throw std::logic_error("a resident recurrent state cannot be restored from KV alone");
+  const auto *saved = dynamic_cast<const NanoState *>(state.get());
+  if (active_ != id || !saved || saved->boundary != boundary)
+    throw std::logic_error("mismatched Nano recurrent checkpoint");
+  model_.restoreRecurrent(saved->history, boundary);
+  return {};
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,

@@ -117,7 +117,7 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
     }
     return layout;
   }
-  for (size_t z = 0; z < layout.size(); ++z) {
+  for (size_t z = experts.ungated ? 1 : 0; z < layout.size(); ++z) {
     const gguf::Repack &repack = experts.projections[z];
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
       throw std::invalid_argument("streamed experts do not match the MoE shape");
@@ -183,9 +183,19 @@ struct Geometry final {
 };
 
 Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
-  if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
+  if (streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
+  const bool latent = streamed.blocks.front().ungated;
+  if (latent) {
+    if (!shape.hiddenSize || shape.hiddenSize % 256 || !shape.expertIntermediateSize ||
+        shape.expertIntermediateSize % 64 || shape.experts != 512 || shape.expertsPerToken != 10 ||
+        shape != latentExpertShape(shape.hiddenSize, shape.expertIntermediateSize, 512, 10))
+      throw std::invalid_argument("invalid latent experts");
+  } else if (!shape.valid()) throw std::invalid_argument("invalid expert store");
   Geometry g;
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
+    if (experts.ungated != latent || (latent && (experts.projections[0].rows ||
+        std::ranges::any_of(experts.trellis, [](const auto &part) { return part.source; }))))
+      throw std::invalid_argument("inconsistent latent expert layout");
     const ExpertLayout layout = expertLayout(experts, shape);
     if (layout.front().trellisCode) {
       g.sourcePlanes = 3;
@@ -306,6 +316,7 @@ struct ExpertStore::Impl {
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // each expert's, kNoSlot when not resident
     uint32_t resident = 0;      // the experts that have a slot
+    std::vector<uint32_t> lastChunk; // Nano may route only a fraction of a block even in a long prefill.
     // Its router, shared-expert gate and selection bias (bind), which
     // predict its routes.
     ops::QuantizedSegment router, scalarGate;
@@ -558,6 +569,8 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   Block &block = blocks[index];
   Size &size = sizes[block.size];
   const bool chunk = longChunk(rows);
+  const bool remember = chunk && block.experts.ungated;
+  if (remember) block.lastChunk.clear();
   ++serial;
   pendingBlock = index;
   // Every routed expert's slot, for the passes after the load.
@@ -568,6 +581,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       const uint32_t expert = tile.expert;
       if (expert >= shape.experts || routedIn[expert] == serial) continue;
       routedIn[expert] = serial;
+      if (remember) block.lastChunk.push_back(expert);
       ++use.routed;
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
         size.recycling.touch(slot, serial, chunk);
@@ -600,6 +614,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   Group &group = reads.groups.emplace_back(Group{index, expert, count, place, {}});
   for (uint32_t z = 0; z < 3; ++z) {
     const ProjectionLayout &projection = sizes[block.size].layout[z];
+    if (!projection.rows) continue;
     const gguf::Repack &repack = block.experts.projections[z];
     const uint64_t first = uint64_t{expert} * projection.rows;
     // Where the file stores each staged plane of the experts' rows: the
@@ -1198,8 +1213,9 @@ void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
   // The GPU repacked the load's last round: no place is taken.
   std::ranges::fill(taken, uint8_t{0});
   std::vector<uint32_t> experts;
-  for (const uint32_t expert : everyExpert)
-    if (blocks[index].slot[expert] == kNoSlot) experts.push_back(expert);
+  const Block &block = blocks[index];
+  for (const uint32_t expert : block.experts.ungated ? block.lastChunk : everyExpert)
+    if (block.slot[expert] == kNoSlot) experts.push_back(expert);
   planAhead(index, experts, counters.uses[static_cast<size_t>(use)]);
 }
 
@@ -1271,6 +1287,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     const uint32_t floorSlots = options.floorBytes ? static_cast<uint32_t>(slotsAt(index, floorShare)) : 0;
     for (size_t z = 0; z < 3; ++z) {
       const ProjectionLayout &projection = size.layout[z];
+      if (!projection.rows) continue;
       size.load.projections[z] = {projection.format,
                                   static_cast<uint32_t>(projection.rows),
                                   static_cast<uint32_t>(projection.columns),
@@ -1289,6 +1306,9 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
       else
         size.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
     }
+    // Keep the address ABI identical to the resident Nano path. The unused
+    // gate aliases up, and the zero-row projection issues no read or write.
+    if (!size.layout[0].rows) size.routed[0] = size.routed[1];
     size.loadGroups = ops::MoE::expertLoadGroups(size.load);
     // Each chunk's regions over its own slots, in the expert kernels' order
     // (ops::ExpertChunks): plane1's is meta's for a format without one. The
@@ -1317,7 +1337,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
       const metal::MetalBuffer &buffer = size.buffers.emplace_back(
           chunk < chunks.floorChunks ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)
                                      : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label));
-      for (size_t z = 0; z < 3; ++z) {
+      for (size_t projection = 0; projection < 3; ++projection) {
+        const size_t z = size.layout[projection].rows ? projection : 1;
         const std::array<uint64_t, 3> &regionBytes = size.layout[z].planes;
         const metal::MetalBuffer meta = backend.view(buffer, regions[z][2], held * regionBytes[2]);
         planes.push_back(backend.view(buffer, regions[z][0], held * regionBytes[0]));
@@ -1406,16 +1427,28 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
 
 void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                           const std::function<void()> &beside) const {
+  if (parts.empty()) throw std::invalid_argument("an expert load serves no step");
+  encodeLoad(graph, parts, block, beside, nullptr, 0);
+}
+
+void ExpertStore::addLatentLoad(metal::CommandGraph &graph, const ops::MoeScratch &scratch,
+                                uint32_t rows, uint32_t block) const {
+  if (!rows) throw std::invalid_argument("empty latent expert load");
+  encodeLoad(graph, {}, block, {}, &scratch, rows);
+}
+
+void ExpertStore::encodeLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
+                             const std::function<void()> &beside, const ops::MoeScratch *latent, uint32_t rows) const {
   const Impl &impl = *impl_;
   const Impl::Size &size = impl.sizes[impl.blocks.at(block).size];
+  if (impl.blocks[block].experts.ungated != bool(latent)) throw std::invalid_argument("wrong expert load path");
   const ops::MoeShape shape = impl.shape;
-  if (parts.empty()) throw std::invalid_argument("an expert load serves no step");
   if (!impl.streams(block)) throw std::invalid_argument("a block of a size of one block does not load");
   // A load serves a decode step when its steps route lanes' verify rows.
-  LoadUse use = LoadUse::Prefill;
-  uint32_t rows = 0;
+  LoadUse use = latent && rows == 1 ? LoadUse::Decode : LoadUse::Prefill;
   std::vector<Impl::PartTiles> tiles;
   tiles.reserve(parts.size());
+  if (latent) tiles.push_back({latent->tileDescriptors, latent->tileCount});
   for (const ops::MoeLoadPart &part : parts) {
     if (part.buffers->lanes) use = LoadUse::Decode;
     rows += part.plan->rows();
@@ -1428,7 +1461,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // stream: that block's routing of this block's input, over the rows the
   // step routes.
   const bool cycle = Impl::cycleLoad(rows);
-  const bool predicted = cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  const bool predicted = !latent && cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
   Impl::RoutedRows routed;
   if (predicted) {
     // Only prompts of more than a chunk's rows, which a cycle's load never
@@ -1512,6 +1545,7 @@ void ExpertStore::release() {
   for (Impl::Block &block : impl.blocks) {
     std::ranges::fill(block.slot, kNoSlot);
     block.resident = 0;
+    block.lastChunk.clear();
   }
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), impl.tables.sizeBytes() / sizeof(uint32_t),
               MOE_SLOT_ABSENT);

@@ -83,7 +83,7 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
                       const ExpertChunks &chunks, const metal::MetalBuffer &routedNorm,
                       const metal::MetalBuffer &normedOut, uint32_t rows, uint32_t tileRows, uint32_t maxTiles,
                       uint32_t latentDim, uint32_t expertFfn, uint32_t experts, uint32_t expertsPerToken,
-                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe);
+                      uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe, bool streamed = false);
 
 void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
                   uint32_t vocab, uint32_t allowMask, uint32_t groups);

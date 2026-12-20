@@ -1293,7 +1293,7 @@ void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
 // keep-alive passes after it.
 // A command that requests renewal keeps the same keep-alive and can
 // receive requests during the host step.
-void longCommandKeepsResidency(const std::string &metallibPath, bool renew = false) {
+void longCommandKeepsResidency(const std::string &metallibPath, bool renew = false, bool loading = false) {
     constexpr double kKeepAliveSeconds = 0.5;
     constexpr auto kStep = std::chrono::milliseconds(2000);
     ResidencyCalls calls;
@@ -1314,13 +1314,16 @@ void longCommandKeepsResidency(const std::string &metallibPath, bool renew = fal
         requestsBefore = calls.requests;
         endsBefore = calls.ends;
         std::this_thread::sleep_for(kStep);
-        require((renew ? calls.requests > requestsBefore : calls.requests == requestsBefore) && calls.ends == endsBefore,
+        const bool requested = calls.requests > requestsBefore;
+        require(requested == (renew || loading) && calls.ends == endsBefore,
                 "unexpected heartbeat during a long command: " +
                     std::to_string(calls.requests - requestsBefore) + " requests, " +
                     std::to_string(calls.ends - endsBefore) + " ends");
     };
     const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, slowStep}};
-    (void)backend.submitCommandAsync(Command{dispatches, steps, renew}).wait();
+    const auto run = [&] { (void)backend.submitCommandAsync(Command{dispatches, steps, renew}).wait(); };
+    if (loading) backend.withResidentLoad(run);
+    else run();
     require(*value == 2, "a long command produced the wrong result");
     require(waitFor([&] { return calls.ends > endsBefore; }, std::chrono::seconds(3)),
             "residency did not lapse after the long command");
@@ -4351,6 +4354,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},
         {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
         {"longCommandRenewsResidency", [] { longCommandKeepsResidency(metallib, true); }},
+        {"residentLoadRenewsResidency", [] { longCommandKeepsResidency(metallib, false, true); }},
         {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
         {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
         {"residencyEndsWithoutBlits", [] { residencyEndsWithoutBlits(metallib); }},
