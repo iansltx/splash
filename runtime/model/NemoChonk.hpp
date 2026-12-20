@@ -108,7 +108,7 @@ public:
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
-  [[nodiscard]] static std::filesystem::path findGgufInDirectory(const std::filesystem::path &path);
+  [[nodiscard]] static std::vector<std::filesystem::path> findGgufsInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static void inspect(const std::filesystem::path &targetDir);
 
