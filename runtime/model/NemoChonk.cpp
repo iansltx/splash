@@ -253,13 +253,21 @@ std::vector<std::filesystem::path> NemoChonkModel::findGgufsInDirectory(const st
     if (std::regex_match(filename, match, splitPart)) {
       const auto directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
       const auto parts = findTargetGgufs(directory);
+      if (parts.size() != std::stoul(match[3].str()))
+        throw std::runtime_error("split GGUF is incomplete for " + filename);
+      bool includesPath = false;
       for (const auto &part : parts) {
         std::smatch partMatch;
         const std::string partName = part.filename().string();
-        if (!std::regex_match(partName, partMatch, splitPart) ||
-            partMatch[1].str() != match[1].str())
+        if (!std::regex_match(partName, partMatch, splitPart))
           throw std::runtime_error("split GGUF part does not match " + filename);
+        if (partMatch[3].str() != match[3].str())
+          throw std::runtime_error("split GGUF part count does not match " + filename);
+        std::error_code equivalentError;
+        if (std::filesystem::equivalent(part, path, equivalentError) && !equivalentError) includesPath = true;
       }
+      if (!includesPath)
+        throw std::runtime_error("split GGUF does not contain " + filename);
       return parts;
     }
     return {path};
