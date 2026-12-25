@@ -64,6 +64,16 @@ struct NemoChonkOptions final {
   uint32_t aneDenseFfnBlocks = 3;  // Blocks of aneFfnBlockCols per Dense FFN layer (4608 ANE / 7680 GPU balanced)
   uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1536 ANE / 2560 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
+
+  // Built-in MTP draft head (NemoChonk predictor block, mtp-*.gguf). The predictor
+  // file is auto-paired from the target's directory when mtpPath is empty; set
+  // SPLASH_NEMO_MTP=0 to disable or SPLASH_NEMO_MTP=<file> to pick one explicitly.
+  std::string mtpPath;
+  // Max speculative draft tokens per cycle (rows = 1 + depth). Only depth 0 or 1
+  // keeps a lossless greedy stream: up to two rows run the same GgufColumn tile as
+  // a one-row decode step, while 3+ rows take the prefill tile whose arithmetic
+  // can flip a near-tie.
+  uint32_t mtpMaxDepth = 1;
 };
 
 struct NemoChonkStepStats final {
@@ -88,6 +98,9 @@ struct NemoPendingCommand final {
   uint32_t rows = 0;
   bool useAneMixer = false;
   bool useAneFfn = false;
+  // The chunk wrote the head readouts (lastNormOut_ or readouts_) the MTP
+  // predictor takes as its next hidden input.
+  bool readout = false;
 };
 
 class NemoChonkModel final {
@@ -106,11 +119,25 @@ public:
     return 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
-  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
+  // Largest candidate context whose target fits the budget after the 1 GiB
+  // growth reserve; with `mtpDirectory` set the paired predictor's own bytes
+  // are subtracted too, so auto-pairing an mtp-*.gguf never overcommits.
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled,
+                                            const std::filesystem::path &mtpDirectory = {}) noexcept;
   [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
   [[nodiscard]] static std::filesystem::path findGgufInDirectory(const std::filesystem::path &path);
   [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
   static void inspect(const std::filesystem::path &targetDir);
+
+  // Resolves the built-in MTP predictor file: SPLASH_NEMO_MTP (0/off disables, a
+  // path picks it), else options.mtpPath, else the single mtp-*.gguf beside the
+  // target GGUF. Empty when no predictor is paired.
+  [[nodiscard]] static std::filesystem::path resolveMtpFile(const std::filesystem::path &ggufOrDir,
+                                                            const NemoChonkOptions &options = {});
+  // Extra resident bytes the MTP predictor needs at `context`: its block-40 weights,
+  // one more DSA KV layer, and one set of GDP verification snapshots. 0 when disabled.
+  [[nodiscard]] static uint64_t mtpRequiredBytes(const std::filesystem::path &ggufOrDir, uint32_t context,
+                                                 const NemoChonkOptions &options = {});
 
   NemoChonkModel(metal::MetalBackend &backend, const std::filesystem::path &ggufPath,
                  NemoChonkOptions options = {});
@@ -140,12 +167,54 @@ public:
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
 
+  // Recurrent state snapshot: every GDP layer's conv + ssm state, in layer
+  // order (conv state first, ssm state second per layer). The DSA KV pages
+  // live in the paged KV cache and move with copyPage/clearPage, so a snapshot
+  // does not hold them.
+  // Bytes a snapshot of `gdpLayers` GDP layers occupies; fixed by the shapes.
+  [[nodiscard]] static uint64_t stateSnapshotBytes(const NemoChonkConfig &config, uint32_t gdpLayers) noexcept;
+  [[nodiscard]] uint64_t snapshotBytes() const noexcept;
+  // Copy the live recurrent state into dst (dst.size() == snapshotBytes()).
+  // The caller waits for any in-flight chunk before capturing.
+  void captureState(std::span<uint8_t> dst) const;
+  // Load recurrent state from src and resume at `boundary`. The page table is
+  // left as-is; the next submitChunk supplies the restored KV pages.
+  void restoreState(uint32_t boundary, std::span<const uint8_t> src);
+
   // Asynchronous chunk submission for ResidentDecoder.
   [[nodiscard]] NemoPendingCommand submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
                                                std::span<const uint32_t> pages,
                                                metal::CommandCompletion completion = {},
                                                uint32_t argmaxAllowMask = NEMO_ALLOW_ALL);
   [[nodiscard]] NemoChonkStepStats finishChunk(NemoPendingCommand &pending);
+
+  // Built-in MTP speculative decode (the NemoChonk predictor head, block 40, loaded
+  // from the model directory's mtp-*.gguf). `submitMtpChunk` runs `proposals` draft
+  // steps of the predictor on GPU, then verifies the anchor token plus the drafts in
+  // one target chunk (rows = 1 + proposals) and records the target argmax of every
+  // row (row r's argmax predicts the token that follows input row r). The chunk is
+  // lossless for greedy: the caller only accepts a draft that equals the target's
+  // own argmax, and `commitVerified` rolls the GDP state back to the last accepted
+  // row. `anchor` must be the single token this cycle would have submitted normally
+  // (its predict readout is the previous committed row's readout).
+  [[nodiscard]] bool mtpEnabled() const noexcept { return mtpEnabled_; }
+  [[nodiscard]] uint32_t mtpMaxDepth() const noexcept { return mtpEnabled_ ? mtpMaxDepth_ : 0; }
+  [[nodiscard]] NemoPendingCommand submitMtpChunk(uint32_t anchor, uint32_t proposals,
+                                                  std::span<const uint32_t> pages,
+                                                  metal::CommandCompletion completion = {},
+                                                  uint32_t argmaxAllowMask = NEMO_ALLOW_ALL);
+  // Target argmax for verify row `row` (0 = anchor row; row r's argmax follows row r)
+  // of the finished `submitMtpChunk`. Valid until the next chunk submission.
+  [[nodiscard]] uint32_t verifiedArgmax(uint32_t row) const;
+  // Draft token `index` (0-based) the predictor proposed for verify row `index + 1`,
+  // as the GPU wrote it into the verify chunk's token buffer. Valid until
+  // commitVerified or the next chunk submission.
+  [[nodiscard]] uint32_t draftedToken(uint32_t index) const;
+  // Keep `acceptedProposals` of the `proposals` verified drafts: restores the GDP
+  // state to the snapshot after row `acceptedProposals`, remembers that row's
+  // readout as the predictor's next hidden input, and sets the position so the
+  // next chunk starts right after the last committed row.
+  void commitVerified(uint32_t acceptedProposals, uint32_t proposals);
 
   // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
   // Computes FP32 logits for the final token of the sequence.
@@ -193,6 +262,15 @@ private:
     ops::ExpertChunks expertChunks;
   };
 
+  // Built-in MTP predictor (block 40 in the mtp-*.gguf): a plain pre-norm DSA+MoE
+  // block (no hyper-connections) fed by `eh_proj` of the pair-normed next-token
+  // embedding and previous readout, sharing the target's embedding and LM head.
+  struct PredictorWeights final {
+    LayerWeights block; // block 40: DSA mixer + MoE FFN (no hc_* tensors)
+    metal::MetalBuffer enorm, hnorm, sharedHeadNorm;
+    ops::Projection ehProj; // [2H -> H]
+  };
+
   struct GdpState final {
     metal::MetalBuffer convState; // FP32 [3, conv_channels]
     metal::MetalBuffer ssmState;  // FP32 [24, 64, 128]
@@ -208,12 +286,30 @@ private:
   };
 
   void loadWeights(const std::filesystem::path &ggufPath);
+  void loadPredictor(const std::filesystem::path &mtpFile);
   void allocateStateAndScratch();
   void initAneMixer();
   void initAneFfn();
   void releaseAne();
   void restoreAne();
-  void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
+  void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows,
+                      const metal::MetalBuffer *shortcutIn = nullptr) const;
+  // One predictor (MTP block 40) row at predictor position `pos` (0..). `tokenRow` is
+  // a one-row uint32 view of the input token id; `hidden` is the previous readout.
+  // Writes the predictor KV row at `pos`, runs attention + FFN + head norm into
+  // `outHidden`, then the target LM head's argmax picks the draft token in `draftToken`.
+  void addPredictStep(metal::CommandGraph &graph, uint32_t pos, const metal::MetalBuffer &tokenRow,
+                      const metal::MetalBuffer &hidden, const metal::MetalBuffer &outHidden,
+                      const metal::MetalBuffer &draftToken) const;
+  // Predictor KV cache fill for rows [firstPos, firstPos + rows): pairs the target
+  // token at position q + 1 with the readout at position q and writes only the
+  // predictor's KV row (no attention, no FFN).
+  void addPredictCacheFill(metal::CommandGraph &graph, uint32_t firstPos, uint32_t rows,
+                           const metal::MetalBuffer &tokenRows, const metal::MetalBuffer &hiddenRows) const;
+  // Shared encoder for submitChunk (verifyProposals == 0) and submitMtpChunk (> 0).
+  NemoPendingCommand submitChunkImpl(std::span<const uint32_t> tokens, bool computeLogits, uint32_t verifyProposals,
+                                     std::span<const uint32_t> pages, metal::CommandCompletion completion,
+                                     uint32_t argmaxAllowMask);
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::Projection &proj, const metal::MetalBuffer &output,
@@ -292,6 +388,30 @@ private:
   ops::LinearScratch linearScratch_{};
   std::unique_ptr<ops::AneNemoMixer> aneMixer_;
   std::unique_ptr<ops::AneNemoFfn> aneFfn_;
+
+  // Built-in MTP predictor weights, state and scratch (empty when disabled).
+  PredictorWeights pred_;
+  DsaState predDsa_;
+  bool mtpEnabled_ = false;
+  uint32_t mtpMaxDepth_ = 0;      // 0..3: max drafts per cycle
+  uint32_t verifyRows_ = 0;       // rows of the last submitMtpChunk (0 = none)
+  std::vector<metal::MetalBuffer> gdpConvSnaps_; // per GDP layer [mtpMaxDepth, 3 * convChannels]
+  std::vector<metal::MetalBuffer> gdpSsmSnaps_;  // per GDP layer [mtpMaxDepth, ssmHeads, ssmValDim, ssmKeyDim]
+  metal::MetalBuffer mtpHidden_;       // [H] bf16: readout of the last committed row (predictor hidden input)
+  metal::MetalBuffer readouts_;        // [maxChunk, H] bf16: per-row readouts of a chunk (MTP cache fill / verify)
+  metal::MetalBuffer predPair_;        // [maxChunk, 2H] bf16: concat(normE(emb), normH(hidden))
+  metal::MetalBuffer predEmb_;         // [H] bf16
+  metal::MetalBuffer predX_;           // [H] bf16: prediction residual stream
+  metal::MetalBuffer predHidden_;      // [2][H] bf16: draft step output hidden (ping-pong)
+  metal::MetalBuffer predShortcut_;    // [H] bf16: rmsnorm(pre-attention x, ffn_pre_exp_norm)
+  metal::MetalBuffer predInput_;       // [H] bf16: rmsnorm(x, attn_norm / ffn_norm)
+  metal::MetalBuffer predUpdate_;      // [H] bf16: attention / shared expert output
+  metal::MetalBuffer predHout_;        // [H] bf16: rmsnorm(x, shared_head_norm)
+  metal::MetalBuffer predTopkScratch_; // top-k radix scratch of the predictor's indexer
+  metal::MetalBuffer verifyLogits_;    // [linearPrefill storage rows, vocab] f32
+  metal::MetalBuffer verifyArgmax_;    // [verify rows, kArgmaxGroups] NemoArgmaxPartial
+  uint32_t verifyStorageRows_ = 0;
+  uint32_t predRows_ = 0; // rows the one-row predictor buffers are sized for (decode tile storage)
 
   uint32_t position_ = 0;
   uint64_t weightBytes_ = 0;

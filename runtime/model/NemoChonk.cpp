@@ -30,9 +30,25 @@ constexpr uint64_t kAlign = 256;
 constexpr uint32_t kMaxDecodeSplits = 32;
 constexpr uint32_t kDsaDecodeRowCutoff = 32;
 constexpr uint32_t kArgmaxGroups = 32;
-constexpr uint64_t kBaseBytesGpu = (50ULL << 30) + (256ULL << 20);
-constexpr uint64_t kBaseBytesAne = (53ULL << 30) + (665ULL << 20);
+// Measured for the APEX-I-Mini MXFP4 NemoChonk pack (36.8 GiB weights): peak
+// memory is 42.77 GiB with MTP at 64K on the ANE path (base ~40.5-40.7 GiB).
+// The old constants assumed the 49.7 GiB MXFP4 pack and overbooked by 13 GiB.
+constexpr uint64_t kBaseBytesGpu = (37ULL << 30) + (512ULL << 20);
+constexpr uint64_t kBaseBytesAne = 41ULL << 30;
 constexpr uint64_t kAutoContextReserve = 1ULL << 30;
+
+// Bytes one GDP layer devotes to its convolution history and ssm state.
+uint64_t convStateBytes(const NemoChonkConfig &config) noexcept {
+  const uint64_t convChannels =
+      uint64_t{config.ssmHeads} *
+      (config.ssmKeyDim + uint64_t{config.householder} * (uint64_t{config.ssmKeyDim} + config.ssmValDim));
+  const uint64_t taps = config.ssmConvK > 0 ? uint64_t{config.ssmConvK - 1} : 0;
+  return taps * convChannels * sizeof(float);
+}
+
+uint64_t ssmStateBytes(const NemoChonkConfig &config) noexcept {
+  return uint64_t{config.ssmHeads} * config.ssmValDim * config.ssmKeyDim * sizeof(float);
+}
 
 bool envDisables(const char *name) noexcept {
   const char *v = std::getenv(name);
@@ -223,12 +239,14 @@ uint64_t NemoChonkModel::requiredBytes(uint32_t context, bool aneEnabled) noexce
   return (aneEnabled ? kBaseBytesAne : kBaseBytesGpu) + kvBytes + scoreBytes;
 }
 
-uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept {
+uint32_t NemoChonkModel::autoContext(uint64_t budgetBytes, bool aneEnabled,
+                                     const std::filesystem::path &mtpDirectory) noexcept {
   constexpr std::array<uint32_t, 9> kCandidates{
       1048576, 524288, 262144, 131072, 65536, 32768, 16384, 8192, 4096};
   const uint64_t targetBudget = budgetBytes > kAutoContextReserve ? budgetBytes - kAutoContextReserve : budgetBytes;
   for (uint32_t ctx : kCandidates) {
-    if (requiredBytes(ctx, aneEnabled) <= targetBudget) return ctx;
+    const uint64_t mtp = mtpDirectory.empty() ? 0 : mtpRequiredBytes(mtpDirectory, ctx);
+    if (requiredBytes(ctx, aneEnabled) + mtp <= targetBudget) return ctx;
   }
   return 4096;
 }
@@ -249,13 +267,62 @@ std::filesystem::path NemoChonkModel::findGgufInDirectory(const std::filesystem:
     throw std::runtime_error("NemoChonk model path does not exist: " + path.string());
   std::vector<std::filesystem::path> ggufs;
   for (const auto &entry : std::filesystem::directory_iterator(path, ec)) {
-    if (entry.is_regular_file(ec) && entry.path().extension() == ".gguf")
+    const auto name = entry.path().filename().string();
+    // mtp-*.gguf is the builder's MTP predictor head, never the target model.
+    if (entry.is_regular_file(ec) && entry.path().extension() == ".gguf" && name.rfind("mtp-", 0) != 0)
       ggufs.push_back(entry.path());
   }
   if (ggufs.empty())
     throw std::runtime_error("no GGUF file found in " + path.string());
   std::sort(ggufs.begin(), ggufs.end());
   return ggufs.front();
+}
+
+std::filesystem::path NemoChonkModel::resolveMtpFile(const std::filesystem::path &ggufOrDir,
+                                                    const NemoChonkOptions &options) {
+  if (const char *env = std::getenv("SPLASH_NEMO_MTP"); env && *env) {
+    if (envDisables("SPLASH_NEMO_MTP")) return {};
+    return std::filesystem::path(env);
+  }
+  if (!options.mtpPath.empty()) return options.mtpPath;
+  const auto target = findGgufInDirectory(ggufOrDir);
+  std::error_code ec;
+  std::vector<std::filesystem::path> found;
+  for (const auto &entry : std::filesystem::directory_iterator(target.parent_path(), ec)) {
+    const auto name = entry.path().filename().string();
+    if (entry.is_regular_file(ec) && entry.path().extension() == ".gguf" && name.rfind("mtp-", 0) == 0)
+      found.push_back(entry.path());
+  }
+  std::sort(found.begin(), found.end());
+  if (found.size() > 1)
+    throw std::runtime_error("multiple mtp-*.gguf beside " + target.string() + ": pick one with SPLASH_NEMO_MTP");
+  return found.empty() ? std::filesystem::path{} : found.front();
+}
+
+uint64_t NemoChonkModel::mtpRequiredBytes(const std::filesystem::path &ggufOrDir, uint32_t context,
+                                          const NemoChonkOptions &options) {
+  std::filesystem::path mtp;
+  try {
+    mtp = resolveMtpFile(ggufOrDir, options);
+  } catch (...) {
+    return 0;
+  }
+  if (mtp.empty() || options.mtpMaxDepth == 0) return 0;
+  std::error_code ec;
+  const uint64_t fileBytes = std::filesystem::file_size(mtp, ec);
+  if (ec) return 0;
+  // The MTP file also carries its own Q8_0 copies of token_embd.weight / output.weight
+  // (the model keeps the target's embedding and LM head, so those are not loaded).
+  constexpr uint64_t kOwnHeads = 2ULL * vocabulary * 3072ULL * 17ULL / 16ULL;
+  const uint64_t weights = fileBytes > kOwnHeads ? fileBytes - kOwnHeads : fileBytes;
+  // One more DSA KV layer (1/8 of pageBytes()) plus the per-row GDP verify snapshots:
+  // 32 GDP layers * depth slots * (3 conv taps * 16896 channels + 24 * 64 * 128 ssm).
+  const uint32_t depth = std::min<uint32_t>(options.mtpMaxDepth, 3u);
+  const uint64_t kv = uint64_t(pageCount(context)) * (pageBytes() / 8);
+  const uint64_t snaps =
+      32ULL * depth * (3ULL * 24ULL * (128ULL + 3ULL * (128ULL + 64ULL)) + 24ULL * 64ULL * 128ULL) * sizeof(float);
+  const uint64_t scratch = uint64_t(64) << 20; // pair input, per-row readouts, verify logits
+  return weights + kv + snaps + scratch;
 }
 
 bool NemoChonkModel::isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept {
@@ -300,7 +367,17 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       linearPrefill_(backend.capabilities(), options.int8Activations, ops::StepKind::Prefill),
       linearDecode_(backend.capabilities(), options.int8Activations, ops::StepKind::Decode),
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
-  loadWeights(findGgufInDirectory(ggufPath));
+  const auto gguf = findGgufInDirectory(ggufPath);
+  loadWeights(gguf);
+  if (const char *depth = std::getenv("SPLASH_NEMO_MTP_DEPTH"); depth && *depth) {
+    const long requested = std::atoi(depth);
+    if (requested > 1)
+      throw std::runtime_error("SPLASH_NEMO_MTP_DEPTH supports only 0 or 1: depth >= 2 verifies 3+ rows at once, "
+                               "which leaves the Apple7 decode tile for arithmetic that can flip greedy near-ties");
+    options_.mtpMaxDepth = static_cast<uint32_t>(std::clamp<long>(requested, 0, 1));
+  }
+  const auto mtpFile = resolveMtpFile(gguf, options);
+  if (!mtpFile.empty() && options.mtpMaxDepth > 0) loadPredictor(mtpFile);
   allocateStateAndScratch();
   initAneMixer();
   initAneFfn();
@@ -640,6 +717,120 @@ void NemoChonkModel::loadWeights(const std::filesystem::path &ggufPath) {
   dsaStates_.resize(nextDsa);
 }
 
+void NemoChonkModel::loadPredictor(const std::filesystem::path &mtpFile) {
+  // The minted MTP GGUF holds the target's last block + 1 (block 40: DSA sparse
+  // attention + latent MoE, plain pre-norm residual - no hyper-connection tensors)
+  // plus the nextn glue (enorm / hnorm / eh_proj / shared_head_norm). Its own Q8_0
+  // copies of token_embd.weight and output.weight are ignored: the predictor shares
+  // the target's embedding and LM head.
+  OpenGguf source(std::vector<std::filesystem::path>{mtpFile});
+  const GgufFile &file = source.file();
+  if (file.metadata().architecture() != "nemochonk")
+    throw std::invalid_argument("expected nemochonk MTP GGUF, got: " + file.metadata().architecture());
+  const uint32_t blocks = requireU32(file, "nemochonk.block_count");
+  if (blocks < config_.blocks + 1)
+    throw std::invalid_argument("MTP GGUF holds " + std::to_string(blocks) + " blocks; expected at least " +
+                                std::to_string(config_.blocks + 1));
+  const std::string p = "blk." + std::to_string(config_.blocks) + ".";
+  const uint32_t hidden = config_.hidden;
+
+  ImagePacker gp;
+  LayerWeights &l = pred_.block;
+  l.isDsa = true;
+  l.hasMoe = true;
+
+  const auto attnNormS = gp.addCopy(file, file.require(p + "attn_norm.weight"));
+  const GgufTensor &wq = file.require(p + "attn_q.weight");
+  const GgufTensor &wk = file.require(p + "attn_k.weight");
+  const GgufTensor &wv = file.require(p + "attn_v.weight");
+  const std::array<const GgufTensor *, 3> qkvSrc{&wq, &wk, &wv};
+  const auto dsaQkvS = gp.addRepack(file, qkvSrc);
+  const GgufTensor &woT = file.require(p + "attn_output.weight");
+  const std::array<const GgufTensor *, 1> woSrc{&woT};
+  const auto dsaWoS = gp.addRepack(file, woSrc);
+  const GgufTensor &iqbT = file.require(p + "indexer.attn_q_b.weight");
+  const std::array<const GgufTensor *, 1> iqbSrc{&iqbT};
+  const auto idxQBS = gp.addRepack(file, iqbSrc);
+  const GgufTensor &ikT = file.require(p + "indexer.attn_k.weight");
+  const std::array<const GgufTensor *, 1> ikSrc{&ikT};
+  const auto idxKS = gp.addRepack(file, ikSrc);
+  // Pad indexer.proj from 4 rows to 8 rows for addGgufFloat (requires n % 8 == 0).
+  const GgufTensor &ipT = file.require(p + "indexer.proj.weight");
+  const auto idxProjS = gp.addCopy(file, ipT, uint64_t{8} * hidden * sizeof(float));
+  const auto idxQNormWS = gp.addCopy(file, file.require(p + "indexer.q_norm.weight"));
+  const auto idxQNormBS = gp.addCopy(file, file.require(p + "indexer.q_norm.bias"));
+  const auto idxKNormWS = gp.addCopy(file, file.require(p + "indexer.k_norm.weight"));
+  const auto idxKNormBS = gp.addCopy(file, file.require(p + "indexer.k_norm.bias"));
+
+  const auto ffnNormS = gp.addCopy(file, file.require(p + "ffn_norm.weight"));
+  const auto preExpNormS = gp.addCopy(file, file.require(p + "ffn_pre_exp_norm.weight"));
+  const auto routedNormS = gp.addCopy(file, file.require(p + "ffn_routed_norm.weight"));
+  const auto expProbsBS = gp.addCopy(file, file.require(p + "exp_probs_b.bias"));
+  const auto routerS = gp.addCopy(file, file.require(p + "ffn_gate_inp.weight"));
+  const GgufTensor &ldT = file.require(p + "ffn_latent_down.weight");
+  const GgufTensor &luT = file.require(p + "ffn_latent_up.weight");
+  const GgufTensor &suT = file.require(p + "ffn_up_shexp.weight");
+  const GgufTensor &sdT = file.require(p + "ffn_down_shexp.weight");
+  const GgufTensor &ueT = file.require(p + "ffn_up_exps.weight");
+  const GgufTensor &deT = file.require(p + "ffn_down_exps.weight");
+  if (!config_.moeExpertFfn) config_.moeExpertFfn = static_cast<uint32_t>(ueT.dims.at(1));
+  const std::array<const GgufTensor *, 1> ldSrc{&ldT}, luSrc{&luT}, suSrc{&suT}, sdSrc{&sdT}, ueSrc{&ueT},
+      deSrc{&deT};
+  const auto latDownS = gp.addRepack(file, ldSrc);
+  const auto latUpS = gp.addRepack(file, luSrc);
+  const auto shUpS = gp.addRepack(file, suSrc);
+  const auto shDownS = gp.addRepack(file, sdSrc);
+  const auto upExpsS = gp.addRepack(file, ueSrc);
+  const auto downExpsS = gp.addRepack(file, deSrc);
+
+  const auto enormS = gp.addCopy(file, file.require(p + "nextn.enorm.weight"));
+  const auto hnormS = gp.addCopy(file, file.require(p + "nextn.hnorm.weight"));
+  const auto headNormS = gp.addCopy(file, file.require(p + "nextn.shared_head_norm.weight"));
+  const GgufTensor &ehT = file.require(p + "nextn.eh_proj.weight");
+  const std::array<const GgufTensor *, 1> ehSrc{&ehT};
+  const auto ehS = gp.addRepack(file, ehSrc);
+
+  l.image = gp.finalize(backend_, weightMemory_->storage(), "nemochonk/mtp-predictor");
+  weightBytes_ += l.image.allocatedBytes();
+
+  const auto viewC = [&](const ImagePacker::CopySlice &s) { return backend_.view(l.image, s.offset, s.bytes); };
+  l.attnNorm = viewC(attnNormS);
+  l.dsaQkv = projectionOf(backend_, l.image, dsaQkvS);
+  l.dsaWo = projectionOf(backend_, l.image, dsaWoS);
+  l.indexerQB = projectionOf(backend_, l.image, idxQBS);
+  l.indexerK = projectionOf(backend_, l.image, idxKS);
+  l.indexerProj = ops::QuantizedSegment::floats(8, hidden, viewC(idxProjS));
+  l.idxQNormW = viewC(idxQNormWS);
+  l.idxQNormB = viewC(idxQNormBS);
+  l.idxKNormW = viewC(idxKNormWS);
+  l.idxKNormB = viewC(idxKNormBS);
+  l.ffnNorm = viewC(ffnNormS);
+  l.ffnPreExpNorm = viewC(preExpNormS);
+  l.ffnRoutedNorm = viewC(routedNormS);
+  l.expProbsB = viewC(expProbsBS);
+  l.router = ops::QuantizedSegment::floats(config_.experts, hidden, viewC(routerS));
+  l.latentDown = projectionOf(backend_, l.image, latDownS);
+  l.latentUp = projectionOf(backend_, l.image, latUpS);
+  l.sharedUp = projectionOf(backend_, l.image, shUpS);
+  l.sharedDown = projectionOf(backend_, l.image, shDownS);
+  l.routedUp = segmentOf(backend_, l.image, upExpsS);
+  l.routedDown = segmentOf(backend_, l.image, downExpsS);
+  std::vector<metal::MetalBuffer> planes{
+      l.routedUp.plane0, l.routedUp.plane1Slot(), l.routedUp.meta,
+      l.routedUp.plane0, l.routedUp.plane1Slot(), l.routedUp.meta,
+      l.routedDown.plane0, l.routedDown.plane1Slot(), l.routedDown.meta};
+  l.expertChunks = ops::ExpertChunks::of(std::move(planes), config_.experts, config_.experts, config_.experts,
+                                         l.routedUp, l.routedUp, l.routedDown);
+
+  pred_.enorm = viewC(enormS);
+  pred_.hnorm = viewC(hnormS);
+  pred_.sharedHeadNorm = viewC(headNormS);
+  pred_.ehProj = projectionOf(backend_, l.image, ehS);
+
+  mtpMaxDepth_ = std::clamp<uint32_t>(options_.mtpMaxDepth, 0u, 3u);
+  mtpEnabled_ = mtpMaxDepth_ > 0;
+}
+
 void NemoChonkModel::allocateStateAndScratch() {
   const auto allocState = [&](uint64_t bytes, const std::string &label) {
     metal::MetalBuffer b = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
@@ -725,6 +916,24 @@ void NemoChonkModel::allocateStateAndScratch() {
       accountProj(l.sharedDown, true);
     }
   }
+  if (mtpEnabled_) {
+    // MTP predictor block 40 (its own DSA+MoE projections and eh_proj), plus the
+    // target LM head run as a short prefill over the verify rows (1 + depth).
+    const LayerWeights &pl = pred_.block;
+    accountProj(pl.dsaQkv, true);
+    accountProj(pl.dsaWo, true);
+    accountProj(pl.indexerQB, true);
+    accountProj(pl.indexerK, true);
+    accountProj(pl.latentDown, true);
+    accountProj(pl.latentUp, true);
+    accountProj(pl.sharedUp, true);
+    accountProj(pl.sharedDown, true);
+    accountProj(pred_.ehProj, true);
+    const ops::ProjectionShape lmSh = lmHead_.shape();
+    verifyStorageRows_ = linearPrefill_.storageRows(mtpMaxDepth_ + 1, lmSh);
+    linSz.include(linearPrefill_.scratchSize(lmSh, mtpMaxDepth_ + 1));
+    linSz.include(linearPrefill_.prefillSplitScratchSize(lmSh, mtpMaxDepth_ + 1));
+  }
   const uint32_t lmRows = linearDecode_.storageRows(1, lmHead_.shape());
 
   tokensBuf_ = allocScratch(uint64_t{maxChunk} * sizeof(uint32_t), "nemochonk/tokens");
@@ -756,7 +965,7 @@ void NemoChonkModel::allocateStateAndScratch() {
   dsaIw_ = allocScratch(uint64_t{maxChunk} * 8 * sizeof(float), "nemochonk/dsa-iw");
   dsaScores_ = allocScratch(uint64_t{std::min(maxChunk, kScoreRows)} * totalPositions_ * sizeof(float),
                             "nemochonk/dsa-scores");
-  dsaTopkScratch_ = allocScratch(uint64_t{2120} * sizeof(uint32_t), "nemochonk/dsa-topk-scratch");
+  dsaTopkScratch_ = allocScratch(uint64_t{2184} * sizeof(uint32_t), "nemochonk/dsa-topk-scratch");
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   dsaTopk_ = allocScratch(uint64_t{maxChunk} * config_.idxTopK * sizeof(uint32_t), "nemochonk/dsa-topk");
   const uint64_t maxDecodePartialSlots = uint64_t{kDsaDecodeRowCutoff} * kMaxDecodeSplits * config_.attnHeads;
@@ -765,6 +974,58 @@ void NemoChonkModel::allocateStateAndScratch() {
   dsaPartialO_ = allocScratch(maxDecodePartialSlots * config_.headDim * sizeof(float), "nemochonk/dsa-partial-o");
   dsaAttnOut_ = allocScratch(uint64_t{maxStoreRows} * config_.attnHeads * config_.headDim * sizeof(uint16_t),
                              "nemochonk/dsa-attn-out");
+
+  // Built-in MTP predictor state and scratch.
+  if (mtpEnabled_) {
+    DsaState &st = predDsa_;
+    const uint64_t kvBlocks = config_.headDim / 128u;
+    st.kCache = allocKv(uint64_t{totalPositions_} * config_.headDim, "nemochonk/mtp-k-cache");
+    st.kScales = allocKv(uint64_t{totalPositions_} * kvBlocks, "nemochonk/mtp-k-scales");
+    st.vCache = allocKv(uint64_t{totalPositions_} * config_.headDim, "nemochonk/mtp-v-cache");
+    st.vScales = allocKv(uint64_t{totalPositions_} * kvBlocks, "nemochonk/mtp-v-scales");
+    st.ikCache = allocKv(uint64_t{totalPositions_} * config_.idxDim, "nemochonk/mtp-ik-cache");
+    st.ikScales = allocKv(uint64_t{totalPositions_}, "nemochonk/mtp-ik-scales");
+    const uint64_t ssmFloats = uint64_t{config_.ssmHeads} * config_.ssmValDim * config_.ssmKeyDim;
+    gdpConvSnaps_.resize(gdpStates_.size());
+    gdpSsmSnaps_.resize(gdpStates_.size());
+    for (size_t i = 0; i < gdpStates_.size(); ++i) {
+      gdpConvSnaps_[i] = allocState(uint64_t{mtpMaxDepth_} * 3u * convChannels * sizeof(float),
+                                    "nemochonk/mtp-conv-snap-" + std::to_string(i));
+      gdpSsmSnaps_[i] = allocState(uint64_t{mtpMaxDepth_} * ssmFloats * sizeof(float),
+                                   "nemochonk/mtp-ssm-snap-" + std::to_string(i));
+    }
+    mtpHidden_ = allocState(uint64_t{config_.hidden} * sizeof(uint16_t), "nemochonk/mtp-hidden");
+    readouts_ = allocScratch(uint64_t{std::max(maxChunk, verifyStorageRows_)} * config_.hidden * sizeof(uint16_t),
+                             "nemochonk/mtp-readouts");
+    predPair_ = allocScratch(uint64_t{maxChunk} * 2u * config_.hidden * sizeof(uint16_t), "nemochonk/mtp-pair");
+    // The one-row predictor buffers must hold the decode tiles' storage rows: a
+    // projection requires its input to span storageRows(rows) rows, not just `rows`.
+    const LayerWeights &pl = pred_.block;
+    predRows_ = std::max({8u, lmRows,
+                          linearDecode_.storageRows(1, pred_.ehProj.shape()),
+                          linearDecode_.storageRows(1, pl.dsaQkv.shape()),
+                          linearDecode_.storageRows(1, pl.dsaWo.shape()),
+                          linearDecode_.storageRows(1, pl.indexerQB.shape()),
+                          linearDecode_.storageRows(1, pl.indexerK.shape()),
+                          linearDecode_.storageRows(1, pl.sharedUp.shape()),
+                          linearDecode_.storageRows(1, pl.sharedDown.shape()),
+                          linearDecode_.storageRows(1, pl.latentDown.shape()),
+                          linearDecode_.storageRows(1, pl.latentUp.shape())});
+    const uint64_t oneRow = uint64_t{predRows_} * config_.hidden * sizeof(uint16_t);
+    predEmb_ = allocScratch(oneRow, "nemochonk/mtp-emb");
+    predX_ = allocScratch(oneRow, "nemochonk/mtp-x");
+    predHidden_ = allocScratch(2u * oneRow, "nemochonk/mtp-hidden-out");
+    predShortcut_ = allocScratch(oneRow, "nemochonk/mtp-shortcut");
+    predInput_ = allocScratch(oneRow, "nemochonk/mtp-input");
+    predUpdate_ = allocScratch(oneRow, "nemochonk/mtp-update");
+    predHout_ = allocScratch(oneRow, "nemochonk/mtp-hout");
+    predTopkScratch_ = allocScratch(uint64_t{2184} * sizeof(uint32_t), "nemochonk/mtp-topk-scratch");
+    std::memset(predTopkScratch_.contents(), 0, predTopkScratch_.sizeBytes());
+    verifyLogits_ = allocScratch(uint64_t{verifyStorageRows_} * config_.vocab * sizeof(float),
+                                 "nemochonk/mtp-verify-logits");
+    verifyArgmax_ = allocScratch(uint64_t{mtpMaxDepth_ + 1} * kArgmaxGroups * sizeof(NemoArgmaxPartial),
+                                 "nemochonk/mtp-verify-argmax");
+  }
 
   // Dense FFN & MoE scratch.
   const uint32_t maxInter = std::max(config_.denseFfn, config_.moeExpertFfn);
@@ -872,12 +1133,14 @@ void NemoChonkModel::initAneFfn() {
                                               options_.maxChunkRows);
 }
 
-void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const {
+void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows,
+                                    const metal::MetalBuffer *shortcutIn) const {
   const uint32_t H = config_.hidden;
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
+  const metal::MetalBuffer &shortcut = shortcutIn ? *shortcutIn : shortcutOut_;
 
   const ops::FloatTile rTile = lin.ggufFloatTile(rows, config_.experts, ops::QuantizedSegment::kFloat32);
-  ops::addGgufFloat(graph, shortcutOut_, l.router, moeScratch_.groupedInput, rows,
+  ops::addGgufFloat(graph, shortcut, l.router, moeScratch_.groupedInput, rows,
                     SPLASH_MOE_WIDE_EXPERT_SLOTS, 0, ops::FloatOutput::Float32, rTile);
 
   const uint32_t tileRows = (rows > 32) ? 32u : 8u;
@@ -892,7 +1155,7 @@ void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeigh
       MoeBiasedRouteParams{{rows, H, config_.experts, config_.expertsPerToken}, config_.routedScale},
       MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0});
 
-  addLinear(graph, shortcutOut_, l.latentDown, moeLatent_, rows);
+  addLinear(graph, shortcut, l.latentDown, moeLatent_, rows);
   ops::resident::addLatentExperts(graph, moeLatent_, moeScratch_, slotTable_, expertScales_, l.expertChunks,
                                   l.ffnRoutedNorm, moeNormed_, rows, tileRows, maxTiles, config_.moeLatent,
                                   config_.moeExpertFfn, config_.experts, config_.expertsPerToken, l.routedUp.formatId,
@@ -908,13 +1171,18 @@ void NemoChonkModel::reset() {
   auto *pages = static_cast<uint32_t *>(pageTableBuf_.contents());
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
   std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
+  if (mtpEnabled_) {
+    std::memset(predTopkScratch_.contents(), 0, predTopkScratch_.sizeBytes());
+    std::memset(mtpHidden_.contents(), 0, mtpHidden_.sizeBytes());
+  }
+  verifyRows_ = 0;
   position_ = 0;
 }
 
 void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
   if (std::max(from, to) >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
   if (from == to) return;
-  for (DsaState &st : dsaStates_) {
+  const auto copyState = [&](DsaState &st) {
     const auto copyBuf = [&](const metal::MetalBuffer &buf) {
       const size_t pageBytes = buf.sizeBytes() / totalPages_;
       auto *base = static_cast<uint8_t *>(buf.contents());
@@ -926,12 +1194,14 @@ void NemoChonkModel::copyPage(uint32_t from, uint32_t to) {
     copyBuf(st.vScales);
     copyBuf(st.ikCache);
     copyBuf(st.ikScales);
-  }
+  };
+  for (DsaState &st : dsaStates_) copyState(st);
+  if (mtpEnabled_) copyState(predDsa_);
 }
 
 void NemoChonkModel::clearPage(uint32_t page) {
   if (page >= totalPages_) throw std::out_of_range("NemoChonk KV page out of range");
-  for (DsaState &st : dsaStates_) {
+  const auto zeroState = [&](DsaState &st) {
     const auto zeroBuf = [&](const metal::MetalBuffer &buf) {
       const size_t pageBytes = buf.sizeBytes() / totalPages_;
       std::memset(static_cast<uint8_t *>(buf.contents()) + size_t{page} * pageBytes, 0, pageBytes);
@@ -942,7 +1212,68 @@ void NemoChonkModel::clearPage(uint32_t page) {
     zeroBuf(st.vScales);
     zeroBuf(st.ikCache);
     zeroBuf(st.ikScales);
+  };
+  for (DsaState &st : dsaStates_) zeroState(st);
+  if (mtpEnabled_) zeroState(predDsa_);
+}
+
+uint64_t NemoChonkModel::stateSnapshotBytes(const NemoChonkConfig &config, uint32_t gdpLayers) noexcept {
+  return uint64_t{gdpLayers} * (convStateBytes(config) + ssmStateBytes(config));
+}
+
+uint64_t NemoChonkModel::snapshotBytes() const noexcept {
+  // With the built-in MTP predictor the snapshot also carries the predictor's
+  // hidden input (the last committed row's readout); its own KV lives in pages.
+  const uint64_t hiddenBytes = mtpEnabled_ ? uint64_t{config_.hidden} * sizeof(uint16_t) : 0;
+  return stateSnapshotBytes(config_, static_cast<uint32_t>(gdpStates_.size())) + hiddenBytes;
+}
+
+void NemoChonkModel::captureState(std::span<uint8_t> dst) const {
+  if (dst.size() != snapshotBytes())
+    throw std::invalid_argument("invalid NemoChonk state snapshot size");
+  const uint64_t convBytes = convStateBytes(config_);
+  const uint64_t ssmBytes = ssmStateBytes(config_);
+  size_t off = 0;
+  for (const GdpState &s : gdpStates_) {
+    if (s.convState.sizeBytes() != convBytes || s.ssmState.sizeBytes() != ssmBytes)
+      throw std::logic_error("NemoChonk GDP state buffers do not match model shapes");
+    std::memcpy(dst.data() + off, s.convState.contents(), convBytes);
+    off += convBytes;
+    std::memcpy(dst.data() + off, s.ssmState.contents(), ssmBytes);
+    off += ssmBytes;
   }
+  if (mtpEnabled_) {
+    const auto hiddenBytes = uint64_t{config_.hidden} * sizeof(uint16_t);
+    std::memcpy(dst.data() + off, mtpHidden_.contents(), hiddenBytes);
+    off += hiddenBytes;
+  }
+}
+
+void NemoChonkModel::restoreState(uint32_t boundary, std::span<const uint8_t> src) {
+  if (boundary > options_.maxSeqLen || src.size() != snapshotBytes())
+    throw std::invalid_argument("invalid NemoChonk state restore");
+  const uint64_t convBytes = convStateBytes(config_);
+  const uint64_t ssmBytes = ssmStateBytes(config_);
+  size_t off = 0;
+  for (GdpState &s : gdpStates_) {
+    if (s.convState.sizeBytes() != convBytes || s.ssmState.sizeBytes() != ssmBytes)
+      throw std::logic_error("NemoChonk GDP state buffers do not match model shapes");
+    std::memcpy(s.convState.contents(), src.data() + off, convBytes);
+    off += convBytes;
+    std::memcpy(s.ssmState.contents(), src.data() + off, ssmBytes);
+    off += ssmBytes;
+  }
+  if (mtpEnabled_) {
+    const auto hiddenBytes = uint64_t{config_.hidden} * sizeof(uint16_t);
+    std::memcpy(mtpHidden_.contents(), src.data() + off, hiddenBytes);
+    off += hiddenBytes;
+  }
+  // The top-k radix scratch is seeded once per sequence; a restored sequence
+  // starts from the same clean scratch as a fresh one at `boundary`.
+  std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
+  if (mtpEnabled_) std::memset(predTopkScratch_.contents(), 0, predTopkScratch_.sizeBytes());
+  verifyRows_ = 0;
+  position_ = boundary;
 }
 
 ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
@@ -958,14 +1289,104 @@ ops::PreparedInput NemoChonkModel::addLinear(metal::CommandGraph &graph, const m
   return lin.add(graph, std::move(bufs), proj, plan);
 }
 
-NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
-                                               std::span<const uint32_t> pages,
-                                               metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
+// Predictor KV cache fill for rows [firstPos, firstPos + rows): each row pairs the
+// target token at position q + 1 with the readout at position q (the predictor's
+// block-40 input) and only writes the predictor's sparse-attention KV row.
+void NemoChonkModel::addPredictCacheFill(metal::CommandGraph &graph, uint32_t firstPos, uint32_t rows,
+                                         const metal::MetalBuffer &tokenRows,
+                                         const metal::MetalBuffer &hiddenRows) const {
+  if (!rows) return;
+  const LayerWeights &l = pred_.block;
+  const uint32_t H = config_.hidden;
+  const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
+  ops::Embedding::add(graph, tokenRows, tokenEmbd_, subUpdate_, rows);
+  ops::resident::addMtpPair(graph, subUpdate_, hiddenRows, pred_.enorm, pred_.hnorm, predPair_,
+                            NemoMtpPairParams{rows, H, config_.rmsEps});
+  addLinear(graph, predPair_, pred_.ehProj, normOut_, rows);
+  ops::resident::addRmsNorm(graph, normOut_, l.attnNorm, shortcutOut_, NemoNormParams{rows, H, config_.rmsEps});
+  const ops::PreparedInput prep = addLinear(graph, shortcutOut_, l.dsaQkv, dsaQkv_, rows);
+  addLinear(graph, shortcutOut_, l.indexerK, dsaIkRaw_, rows, prep);
+  ops::resident::addDsaWriteCache(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, predDsa_.kCache,
+                                  predDsa_.kScales, predDsa_.vCache, predDsa_.vScales, predDsa_.ikCache,
+                                  predDsa_.ikScales, pageTableBuf_,
+                                  NemoDsaWriteParams{rows, firstPos, dsaQkvStride, config_.headDim, config_.idxDim,
+                                                     config_.lnEps});
+}
+
+// One full predictor (block 40) row at predictor position `pos`: pair norm + eh_proj,
+// sparse attention over the predictor's own KV pages (kv_len = pos + 1), shared +
+// routed FFN, shared-head norm, then the target LM head to pick the draft token on
+// GPU. `outHidden` receives the predictor hidden (the next draft step's pair input).
+void NemoChonkModel::addPredictStep(metal::CommandGraph &graph, uint32_t pos, const metal::MetalBuffer &tokenRow,
+                                    const metal::MetalBuffer &hidden, const metal::MetalBuffer &outHidden,
+                                    const metal::MetalBuffer &draftToken) const {
+  const LayerWeights &l = pred_.block;
+  const DsaState &st = predDsa_;
+  const uint32_t H = config_.hidden;
+  const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
+  const uint32_t kvLen = pos + 1;
+  ops::Embedding::add(graph, tokenRow, tokenEmbd_, predEmb_, 1);
+  ops::resident::addMtpPair(graph, predEmb_, hidden, pred_.enorm, pred_.hnorm, predPair_,
+                            NemoMtpPairParams{1, H, config_.rmsEps});
+  addLinear(graph, predPair_, pred_.ehProj, predX_, 1);
+  // The routed MoE reads the pre-attention shortcut (rmsnorm with ffn_pre_exp_norm).
+  ops::resident::addRmsNorm(graph, predX_, l.ffnPreExpNorm, predShortcut_, NemoNormParams{1, H, config_.rmsEps});
+  ops::resident::addRmsNorm(graph, predX_, l.attnNorm, predInput_, NemoNormParams{1, H, config_.rmsEps});
+  const ops::PreparedInput prep = addLinear(graph, predInput_, l.dsaQkv, dsaQkv_, 1);
+  addLinear(graph, predInput_, l.indexerK, dsaIkRaw_, 1, prep);
+  ops::resident::addDsaWriteCache(graph, dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.kScales,
+                                  st.vCache, st.vScales, st.ikCache, st.ikScales, pageTableBuf_,
+                                  NemoDsaWriteParams{1, pos, dsaQkvStride, config_.headDim, config_.idxDim,
+                                                     config_.lnEps});
+  if (kvLen > config_.idxTopK) {
+    ops::resident::addLayerNorm(graph, predInput_, l.idxQNormW, l.idxQNormB, dsaIqIn_,
+                                NemoNormParams{1, H, config_.lnEps});
+    addLinear(graph, dsaIqIn_, l.indexerQB, dsaIq_, 1);
+    const ops::FloatTile iwTile = linearDecode_.ggufFloatTile(1, 8, ops::QuantizedSegment::kFloat32);
+    ops::addGgufFloat(graph, predInput_, l.indexerProj, dsaIw_, 1, 8, 0, ops::FloatOutput::Float32, iwTile);
+    const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
+    const uint64_t topkRowBytes = uint64_t{config_.idxTopK} * sizeof(uint32_t);
+    const metal::MetalBuffer subTopk = backend_.view(dsaTopk_, 0, topkRowBytes);
+    const NemoDsaIndexerParams idxP{1, pos, kvLen, config_.idxTopK, config_.idxHeads, config_.idxDim,
+                                    totalPositions_, 8, weightScale};
+    ops::resident::addDsaIndexerChunk(graph, dsaIq_, st.ikCache, st.ikScales, dsaIw_, dsaScores_, pageTableBuf_,
+                                      predTopkScratch_, subTopk, idxP);
+  }
+  const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
+  const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
+  const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
+  const NemoDsaMqaParams mqaP{1, pos, kvLen, config_.idxTopK, config_.attnHeads, config_.headDim, dsaQkvStride,
+                              splits, attnScale};
+  ops::resident::addDsaMqaDecode(graph, dsaQkv_, st.kCache, st.kScales, st.vCache, st.vScales, dsaTopk_,
+                                 dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, dsaAttnOut_, mqaP);
+  addLinear(graph, dsaAttnOut_, l.dsaWo, predUpdate_, 1);
+  ops::resident::addBf16AddInplace(graph, predX_, predUpdate_, H);
+  // FFN: shared expert on the post-attention norm, routed MoE on the shortcut.
+  ops::resident::addRmsNorm(graph, predX_, l.ffnNorm, predInput_, NemoNormParams{1, H, config_.rmsEps});
+  addShortcutMoe(graph, l, 1, &predShortcut_);
+  addLinear(graph, predInput_, l.sharedUp, denseInter_, 1);
+  ops::resident::addClampedRelu2(graph, denseInter_,
+                                 NemoClampedRelu2Params{config_.moeExpertFfn, config_.reluClamp, 1.0f / config_.reluClamp});
+  addLinear(graph, denseInter_, l.sharedDown, predUpdate_, 1);
+  ops::resident::addBf16AddInplace(graph, predX_, predUpdate_, H);
+  ops::resident::addBf16AddInplace(graph, predX_, routedOut_, H);
+  ops::resident::addRmsNorm(graph, predX_, pred_.sharedHeadNorm, outHidden, NemoNormParams{1, H, config_.rmsEps});
+  // Draft token: target LM head on the predictor hidden, argmax reduced to one id.
+  addLinear(graph, outHidden, lmHead_, logitsF32_, 1);
+  ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, NEMO_ALLOW_ALL, kArgmaxGroups);
+  ops::resident::addArgmaxReduce(graph, argmaxBuf_, draftToken, kArgmaxGroups);
+}
+
+NemoPendingCommand NemoChonkModel::submitChunkImpl(std::span<const uint32_t> tokens, bool computeLogits,
+                                                   uint32_t verifyProposals, std::span<const uint32_t> pages,
+                                                   metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
   if (weightMemory_->released())
     throw std::logic_error("NemoChonk command submitted while weights are released");
-  const uint32_t rows = static_cast<uint32_t>(tokens.size());
+  const uint32_t rows = verifyProposals ? 1u + verifyProposals : static_cast<uint32_t>(tokens.size());
   if (!rows || rows > options_.maxChunkRows)
     throw std::invalid_argument("invalid NemoChonk chunk rows");
+  if (verifyProposals && (!mtpEnabled_ || verifyProposals > mtpMaxDepth_ || tokens.size() != 1))
+    throw std::invalid_argument("invalid NemoChonk MTP verify chunk");
   if (position_ + rows > options_.maxSeqLen)
     throw std::runtime_error("NemoChonk sequence exceeds maxSeqLen");
   for (uint32_t token : tokens) {
@@ -981,10 +1402,12 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
     std::memcpy(pageTableBuf_.contents(), pages.data(), pages.size_bytes());
   }
 
-  std::memcpy(tokensBuf_.contents(), tokens.data(), uint64_t{rows} * sizeof(uint32_t));
+  // Row 0 holds the anchor token; an MTP verify chunk's draft rows are written
+  // into tokensBuf_[1..proposals] on GPU by the draft loop below.
+  std::memcpy(tokensBuf_.contents(), tokens.data(), tokens.size_bytes());
 
-  const bool useAneMixer = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
-  const bool useAneFfn = aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
+  const bool useAneMixer = !verifyProposals && aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
+  const bool useAneFfn = !verifyProposals && aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
   metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
   const uint32_t H = config_.hidden;
   const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
@@ -995,6 +1418,24 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
 
   try {
+    // 0. MTP draft loop: the predictor proposes `verifyProposals` tokens after the
+    // anchor row; each step's argmax token lands in tokensBuf_[j + 1] on GPU and is
+    // then verified by the target rows below.
+    if (verifyProposals) {
+      if (position_ == 0) throw std::logic_error("NemoChonk MTP verify needs a non-empty context");
+      const uint64_t rowH = uint64_t{predRows_} * H * sizeof(uint16_t);
+      for (uint32_t j = 0; j < verifyProposals; ++j) {
+        const uint32_t pos = position_ - 1 + j;
+        const metal::MetalBuffer tok = backend_.view(tokensBuf_, uint64_t{j} * sizeof(uint32_t), sizeof(uint32_t));
+        const metal::MetalBuffer draftTok =
+            backend_.view(tokensBuf_, uint64_t{j + 1} * sizeof(uint32_t), sizeof(uint32_t));
+        const metal::MetalBuffer hidden =
+            j == 0 ? mtpHidden_ : backend_.view(predHidden_, uint64_t{(j - 1) & 1u} * rowH, rowH);
+        const metal::MetalBuffer outH = backend_.view(predHidden_, uint64_t{j & 1u} * rowH, rowH);
+        addPredictStep(graph, pos, tok, hidden, outH, draftTok);
+      }
+    }
+
     // 1. Token embeddings -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
     ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
     {
@@ -1034,13 +1475,37 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
         }
 
         const NemoGdpParams gp{rows, config_.ssmHeads, config_.ssmKeyDim, config_.ssmValDim,
-                               config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps};
+                               config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps,
+                               0u, 0u};
         if (rows == 1) {
           ops::resident::addGdpDecodeFused(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
-                                           st.ssmState, gdpGated_, gp);
+                                           st.ssmState, gdpGated_, gp, st.convState, st.ssmState);
+        } else if (verifyProposals) {
+          // Verify chunk: run each row through the single-token fused decode kernel
+          // so every row and the state match one-row decode steps bit for bit (the
+          // prefill scan sums its Householder dots in a different order, which can
+          // flip a near-tie and break greedy losslessness), and keep the state
+          // after each row 0..proposals-1 for commitVerified to roll back to.
+          const uint64_t qkvgRowBytes = uint64_t{qkvgStride} * sizeof(uint16_t);
+          const uint64_t baRowBytes = uint64_t{128} * sizeof(uint16_t);
+          const uint64_t outRowBytes = uint64_t{config_.ssmInner} * sizeof(uint16_t);
+          const metal::MetalBuffer &convSnap = gdpConvSnaps_[l.gdpIndex];
+          const metal::MetalBuffer &ssmSnap = gdpSsmSnaps_[l.gdpIndex];
+          for (uint32_t r = 0; r < rows; ++r) {
+            const metal::MetalBuffer rowQkvg = backend_.view(qkvg_, uint64_t{r} * qkvgRowBytes, qkvgRowBytes);
+            const metal::MetalBuffer rowBa = backend_.view(ba_, uint64_t{r} * baRowBytes, baRowBytes);
+            const metal::MetalBuffer rowOut = backend_.view(gdpGated_, uint64_t{r} * outRowBytes, outRowBytes);
+            NemoGdpParams gpr = gp;
+            gpr.tokens = 1;
+            gpr.capture_slots = r < verifyProposals ? 1u : 0u;
+            gpr.capture_base = r;
+            ops::resident::addGdpDecodeFused(graph, rowQkvg, rowBa, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm,
+                                             st.convState, st.ssmState, rowOut, gpr, convSnap, ssmSnap);
+          }
         } else {
           ops::resident::addGdpPrefill(graph, qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState,
-                                       st.ssmState, convOut_, gdpBeta_, gdpDecay_, gdpOutF32_, gdpGated_, gp);
+                                       st.ssmState, convOut_, gdpBeta_, gdpDecay_, gdpOutF32_, gdpGated_, gp,
+                                       st.convState, st.ssmState);
         }
         addLinear(graph, gdpGated_, l.wo, subUpdate_, rows);
       } else {
@@ -1075,26 +1540,64 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
           ops::addGgufFloat(graph, normOut_, l.indexerProj, dsaIw_, rows, 8, 0, ops::FloatOutput::Float32, iwTile);
 
           const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
-          for (uint32_t rowOff = 0; rowOff < rows; rowOff += kScoreRows) {
-            const uint32_t subRows = std::min(kScoreRows, rows - rowOff);
+          if (verifyProposals) {
+            // Verify chunk: one single-row indexer per row, so the scores and the
+            // top-k selection come from the exact kernels a one-row decode step
+            // uses (the batched top-k ranks ties its own way).
             const uint64_t iqRowBytes = uint64_t{config_.idxHeads} * config_.idxDim * sizeof(uint16_t);
             const uint64_t iwRowBytes = uint64_t{8} * sizeof(float);
             const uint64_t topkRowBytes = uint64_t{config_.idxTopK} * sizeof(uint32_t);
-            const metal::MetalBuffer subIq =
-                backend_.view(dsaIq_, uint64_t{rowOff} * iqRowBytes, uint64_t{subRows} * iqRowBytes);
-            const metal::MetalBuffer subIw =
-                backend_.view(dsaIw_, uint64_t{rowOff} * iwRowBytes, uint64_t{subRows} * iwRowBytes);
-            const metal::MetalBuffer subTopk =
-                backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
-            const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
-                                            config_.idxDim, totalPositions_, 8, weightScale};
-            ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, st.ikScales, subIw, dsaScores_, pageTableBuf_,
-                                              dsaTopkScratch_, subTopk, idxP);
+            for (uint32_t r = 0; r < rows; ++r) {
+              const metal::MetalBuffer rowIq = backend_.view(dsaIq_, uint64_t{r} * iqRowBytes, iqRowBytes);
+              const metal::MetalBuffer rowIw = backend_.view(dsaIw_, uint64_t{r} * iwRowBytes, iwRowBytes);
+              const metal::MetalBuffer rowTopk = backend_.view(dsaTopk_, uint64_t{r} * topkRowBytes, topkRowBytes);
+              const NemoDsaIndexerParams idxP{1, position_ + r, position_ + r + 1, config_.idxTopK, config_.idxHeads,
+                                              config_.idxDim, totalPositions_, 8, weightScale};
+              ops::resident::addDsaIndexerChunk(graph, rowIq, st.ikCache, st.ikScales, rowIw, dsaScores_, pageTableBuf_,
+                                                dsaTopkScratch_, rowTopk, idxP);
+            }
+          } else {
+            for (uint32_t rowOff = 0; rowOff < rows; rowOff += kScoreRows) {
+              const uint32_t subRows = std::min(kScoreRows, rows - rowOff);
+              const uint64_t iqRowBytes = uint64_t{config_.idxHeads} * config_.idxDim * sizeof(uint16_t);
+              const uint64_t iwRowBytes = uint64_t{8} * sizeof(float);
+              const uint64_t topkRowBytes = uint64_t{config_.idxTopK} * sizeof(uint32_t);
+              const metal::MetalBuffer subIq =
+                  backend_.view(dsaIq_, uint64_t{rowOff} * iqRowBytes, uint64_t{subRows} * iqRowBytes);
+              const metal::MetalBuffer subIw =
+                  backend_.view(dsaIw_, uint64_t{rowOff} * iwRowBytes, uint64_t{subRows} * iwRowBytes);
+              const metal::MetalBuffer subTopk =
+                  backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
+              const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
+                                              config_.idxDim, totalPositions_, 8, weightScale};
+              ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, st.ikScales, subIw, dsaScores_, pageTableBuf_,
+                                                dsaTopkScratch_, subTopk, idxP);
+            }
           }
         }
 
         const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
-        if (rows < kDsaDecodeRowCutoff) {
+        if (verifyProposals) {
+          // Verify chunk: one single-row attention per row, with that row's own
+          // position, key count and split count, so each row's mixer output is
+          // bit-identical to a one-row decode step at the same position.
+          const uint64_t qkvRowBytes = uint64_t{dsaQkvStride} * sizeof(uint16_t);
+          const uint64_t topkRowBytes = uint64_t{config_.idxTopK} * sizeof(uint32_t);
+          const uint64_t outRowBytes = uint64_t{config_.attnHeads} * config_.headDim * sizeof(uint16_t);
+          for (uint32_t r = 0; r < rows; ++r) {
+            const uint32_t pos = position_ + r;
+            const uint32_t rowKvLen = pos + 1;
+            const uint32_t effKeys = std::min(rowKvLen, config_.idxTopK);
+            const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
+            const metal::MetalBuffer rowQkv = backend_.view(dsaQkv_, uint64_t{r} * qkvRowBytes, qkvRowBytes);
+            const metal::MetalBuffer rowTopk = backend_.view(dsaTopk_, uint64_t{r} * topkRowBytes, topkRowBytes);
+            const metal::MetalBuffer rowOut = backend_.view(dsaAttnOut_, uint64_t{r} * outRowBytes, outRowBytes);
+            const NemoDsaMqaParams mqaP{1, pos, rowKvLen, config_.idxTopK, config_.attnHeads, config_.headDim,
+                                        dsaQkvStride, splits, attnScale};
+            ops::resident::addDsaMqaDecode(graph, rowQkv, st.kCache, st.kScales, st.vCache, st.vScales, rowTopk,
+                                           dsaPartialM_, dsaPartialL_, dsaPartialO_, pageTableBuf_, rowOut, mqaP);
+          }
+        } else if (rows < kDsaDecodeRowCutoff) {
           const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
           const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
           const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
@@ -1190,6 +1693,13 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
                                            nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
                                            nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm, shortcutOut_,
                                            NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd});
+      } else if (mtpEnabled_ && (verifyProposals || rows > 1)) {
+        // Final layer (il == 39): with the MTP predictor every row's readout is
+        // kept - verify rows feed the per-row argmaxes and the predictor fill,
+        // prefill rows feed the predictor fill.
+        ops::resident::addWideWriteReadRms(graph, streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix,
+                                           l.hcFfnWrite, hcHeadRead_, outputNorm_, readouts_, hcHeadRead_, outputNorm_,
+                                           readouts_, NemoWideReadParams{rows, H, config_.rmsEps, 0u, hasAdd});
       } else if (computeLogits) {
         // Final layer (il == 39): only row (rows - 1) needs the head readout!
         const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
@@ -1204,10 +1714,52 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
       }
     }
 
-    // 3. LM head + GPU argmax (only on the final token of this call).
-    if (computeLogits) {
-      addLinear(graph, lastNormOut_, lmHead_, logitsF32_, 1);
+    // 3. LM head + GPU argmax (only on the final token of this call), or the MTP
+    // verification's per-row logits and argmaxes.
+    if (verifyProposals) {
+      addLinear(graph, readouts_, lmHead_, verifyLogits_, rows);
+      const uint64_t logitRow = uint64_t{config_.vocab} * sizeof(float);
+      const uint64_t argRow = uint64_t{kArgmaxGroups} * sizeof(NemoArgmaxPartial);
+      for (uint32_t r = 0; r < rows; ++r) {
+        const metal::MetalBuffer rowLogits = backend_.view(verifyLogits_, uint64_t{r} * logitRow, logitRow);
+        const metal::MetalBuffer rowArgmax = backend_.view(verifyArgmax_, uint64_t{r} * argRow, argRow);
+        ops::resident::addArgmaxF32(graph, rowLogits, rowArgmax, config_.vocab, argmaxAllowMask, kArgmaxGroups);
+      }
+    } else if (computeLogits) {
+      // An MTP-enabled multi-row chunk kept every row's readout in readouts_;
+      // the final row is this call's head input.
+      const metal::MetalBuffer logitIn =
+          (mtpEnabled_ && rows > 1)
+              ? backend_.view(readouts_, uint64_t{rows - 1} * H * sizeof(uint16_t), uint64_t{H} * sizeof(uint16_t))
+              : lastNormOut_;
+      addLinear(graph, logitIn, lmHead_, logitsF32_, 1);
       ops::resident::addArgmaxF32(graph, logitsF32_, argmaxBuf_, config_.vocab, argmaxAllowMask, kArgmaxGroups);
+    }
+
+    // 4. Predictor KV cache fill for the rows this chunk produced readouts for.
+    if (mtpEnabled_) {
+      if (verifyProposals) {
+        // Rows q = position_ .. position_ + proposals - 1: pair (row r's token, row
+        // r - 1's readout) for r = 1..proposals. (Row position_ - 1 was written by
+        // draft step 0, pairing the anchor with the previous readout.)
+        const metal::MetalBuffer tokRows =
+            backend_.view(tokensBuf_, sizeof(uint32_t), uint64_t{verifyProposals} * sizeof(uint32_t));
+        const metal::MetalBuffer hidRows = backend_.view(readouts_, 0, uint64_t{verifyProposals} * H * sizeof(uint16_t));
+        addPredictCacheFill(graph, position_, verifyProposals, tokRows, hidRows);
+      } else {
+        // Row q = position_ - 1 pairs the chunk's first token with the previous
+        // readout; rows q = position_.. come from this chunk's own readouts.
+        if (position_ > 0) {
+          const metal::MetalBuffer tok0 = backend_.view(tokensBuf_, 0, sizeof(uint32_t));
+          addPredictCacheFill(graph, position_ - 1, 1, tok0, mtpHidden_);
+        }
+        if (rows > 1) {
+          const metal::MetalBuffer tokRows =
+              backend_.view(tokensBuf_, sizeof(uint32_t), uint64_t{rows - 1} * sizeof(uint32_t));
+          const metal::MetalBuffer hidRows = backend_.view(readouts_, 0, uint64_t{rows - 1} * H * sizeof(uint16_t));
+          addPredictCacheFill(graph, position_, rows - 1, tokRows, hidRows);
+        }
+      }
     }
   } catch (const std::exception &e) {
     if (useAneMixer) aneMixer_->cancelPending(e.what());
@@ -1226,7 +1778,79 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
   // allow the residency heartbeat to keep all resident layer weights wired across them.
   command.renewResidency = useAneMixer || useAneFfn;
   metal::CommandTicket ticket = backend_.submitCommandAsync(command, std::move(completion));
-  return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn};
+  verifyRows_ = verifyProposals ? rows : 0;
+  const bool readout = verifyProposals != 0 || computeLogits || (mtpEnabled_ && rows > 1);
+  return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn, readout};
+}
+
+NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
+                                               std::span<const uint32_t> pages,
+                                               metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
+  return submitChunkImpl(tokens, computeLogits, 0, pages, std::move(completion), argmaxAllowMask);
+}
+
+NemoPendingCommand NemoChonkModel::submitMtpChunk(uint32_t anchor, uint32_t proposals, std::span<const uint32_t> pages,
+                                                  metal::CommandCompletion completion, uint32_t argmaxAllowMask) {
+  return submitChunkImpl(std::span<const uint32_t>{&anchor, 1}, true, proposals, pages, std::move(completion),
+                         argmaxAllowMask);
+}
+
+uint32_t NemoChonkModel::verifiedArgmax(uint32_t row) const {
+  if (!mtpEnabled_ || row >= verifyRows_) throw std::out_of_range("NemoChonk verify row out of range");
+  const auto *parts = static_cast<const NemoArgmaxPartial *>(verifyArgmax_.contents()) + uint64_t{row} * kArgmaxGroups;
+  float bestV = -std::numeric_limits<float>::infinity();
+  uint32_t bestI = UINT32_MAX;
+  for (uint32_t g = 0; g < kArgmaxGroups; ++g) {
+    if (std::isnan(parts[g].val) || parts[g].val == std::numeric_limits<float>::infinity()) return UINT32_MAX;
+    if (parts[g].val > bestV || (parts[g].val == bestV && parts[g].idx < bestI)) {
+      bestV = parts[g].val;
+      bestI = parts[g].idx;
+    }
+  }
+  return bestI;
+}
+
+uint32_t NemoChonkModel::draftedToken(uint32_t index) const {
+  if (!mtpEnabled_ || verifyRows_ < 2 || index + 1 >= verifyRows_)
+    throw std::out_of_range("NemoChonk draft token out of range");
+  return static_cast<const uint32_t *>(tokensBuf_.contents())[index + 1];
+}
+
+void NemoChonkModel::commitVerified(uint32_t acceptedProposals, uint32_t proposals) {
+  if (!mtpEnabled_ || verifyRows_ != 1u + proposals || acceptedProposals > proposals)
+    throw std::invalid_argument("invalid NemoChonk MTP commit");
+  // The verify chunk advanced every GDP state through all rows; put back the state
+  // snapshot from after the last accepted row (all accepted: the live state is it).
+  if (acceptedProposals < proposals) {
+    if (proposals == 1 && acceptedProposals == 0 && mtpMaxDepth_ == 1) {
+      // Depth one rolls back with a buffer swap rather than a 31 MiB copy. The single
+      // snapshot slot holds exactly the state as of after row 0, and the live state is
+      // the same size, so the snapshot becomes the live state and the old live buffer
+      // becomes the snapshot target that the next verify overwrites.
+      for (size_t i = 0; i < gdpStates_.size(); ++i) {
+        std::swap(gdpStates_[i].convState, gdpConvSnaps_[i]);
+        std::swap(gdpStates_[i].ssmState, gdpSsmSnaps_[i]);
+      }
+    } else {
+      const uint64_t convBytes = convStateBytes(config_);
+      const uint64_t ssmBytes = ssmStateBytes(config_);
+      for (size_t i = 0; i < gdpStates_.size(); ++i) {
+        GdpState &s = gdpStates_[i];
+        std::memcpy(s.convState.contents(),
+                    static_cast<const uint8_t *>(gdpConvSnaps_[i].contents()) + uint64_t{acceptedProposals} * convBytes,
+                    convBytes);
+        std::memcpy(s.ssmState.contents(),
+                    static_cast<const uint8_t *>(gdpSsmSnaps_[i].contents()) + uint64_t{acceptedProposals} * ssmBytes,
+                    ssmBytes);
+      }
+    }
+  }
+  // The next draft step's predictor hidden input is the last committed row's readout.
+  const uint64_t rowBytes = uint64_t{config_.hidden} * sizeof(uint16_t);
+  std::memcpy(mtpHidden_.contents(),
+              static_cast<const uint8_t *>(readouts_.contents()) + uint64_t{acceptedProposals} * rowBytes, rowBytes);
+  verifyRows_ = 0;
+  position_ -= proposals - acceptedProposals;
 }
 
 NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
@@ -1240,6 +1864,15 @@ NemoChonkStepStats NemoChonkModel::finishChunk(NemoPendingCommand &pending) {
     throw std::runtime_error("NemoChonk ANE FFN failed: " + aneFfn_->reason());
   }
   position_ += pending.rows;
+  if (mtpEnabled_ && pending.readout) {
+    // Keep the last row's readout as the predictor's hidden input. (A verify chunk
+    // overwrites this with the accepted row's readout in commitVerified.)
+    const uint64_t rowBytes = uint64_t{config_.hidden} * sizeof(uint16_t);
+    const void *src = pending.rows > 1
+                          ? static_cast<const uint8_t *>(readouts_.contents()) + uint64_t{pending.rows - 1} * rowBytes
+                          : lastNormOut_.contents();
+    std::memcpy(mtpHidden_.contents(), src, rowBytes);
+  }
   return {t.gpuSeconds, t.wallSeconds};
 }
 

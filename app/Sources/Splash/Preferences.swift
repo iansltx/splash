@@ -607,6 +607,14 @@ extension LaunchOption {
             help: "Verify the full draft at each step. This can slow replies. Changes in cache or workload can still affect output.",
             section: .inference, kind: .choice(standard: "Off", choices: [("all", "On")], custom: nil)),
         LaunchOption(
+            flag: "--no-mtp", title: "Built-in draft head",
+            help: "A NemoChonk model pairs the mtp-*.gguf beside it and checks ahead the tokens it drafts, which makes predictable replies faster and leaves them the same. Off runs every token through the model alone.",
+            section: .inference, kind: .toggle(on: false)),
+        LaunchOption(
+            flag: "--mtp-depth", title: "Draft tokens checked ahead",
+            help: "How many tokens the NemoChonk draft head proposes for each check, 0 or 1. Leave at 1.",
+            section: .inference, kind: .choice(standard: "1", choices: [("0", "Off")], custom: nil)),
+        LaunchOption(
             flag: "--disable-ane", title: "Neural Engine for long prompts",
             help: "Reads long prompts faster on models that can use it.",
             section: .inference, kind: .toggle(on: false)),

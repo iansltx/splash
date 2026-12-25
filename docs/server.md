@@ -213,6 +213,9 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
+| `--mtp` | The `mtp-*.gguf` beside a local NemoChonk target | The built-in MTP draft head (GGUF) a resident NemoChonk target drafts with: a local path. A target with one `mtp-*.gguf` in its model directory pairs it without the flag. Greedy requests verify one drafted token ahead; the accepted tokens are the same as with the draft off. See [built-in MTP drafting](models.md#built-in-mtp-drafting). |
+| `--no-mtp` | Off | Turn the built-in MTP draft decoder off for a paired NemoChonk target; every token is decoded directly. |
+| `--mtp-depth` | `SPLASH_NEMO_MTP_DEPTH` or `1` | Tokens the MTP predictor drafts ahead per verify chunk, `0` or `1`. Depth one runs the two verify rows through the same decode tile as one-row decode, so greedy output is unchanged; a deeper draft verifies three or more rows through the prefill tile, whose arithmetic can change a near tie. |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does; a source checkout's build uses only installed packages and local wheel directories listed in `PIP_FIND_LINKS`. It ignores pip configuration files and other pip environment settings. See [revisions](#revisions). |
 | `--port` | `SPLASH_PORT` or `8000` | HTTP port. |

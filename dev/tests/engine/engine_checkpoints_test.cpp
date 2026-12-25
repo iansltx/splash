@@ -1647,6 +1647,74 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
+// The resident target runs with no rolling checkpoints (serveResident sets
+// prefillCheckpointTokens = 0) and one lane. The next chat turn re-renders the
+// prompt past the generation prompt the first turn ended with, so the first
+// turn must keep the state at its prompt replay boundary and the second turn
+// must resume from it, with the KV match ending at that state rather than
+// past it.
+void testResidentPathPromptReplayStateResumesNextTurn() {
+  test::HarnessOptions options;
+  options.pages = 1024;
+  options.engine.prefillCheckpointTokens = 0;
+  options.shape = [](Executor &shape) { shape.maximumLanes = 1; };
+  test::EngineHarness h(std::move(options));
+  engine::Cache &resources = h.cache;
+  Executor &executor = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+
+  // 94 full pages of shared history, then the 7-token generation prompt the
+  // first turn's prompt ends with. Its replay boundary lands at 3008.
+  std::vector<uint32_t> history(3008);
+  std::iota(history.begin(), history.end(), 1);
+  constexpr uint32_t kReplayTokens = 3008;
+  std::vector<uint32_t> first = history;
+  first.insert(first.end(), {900001, 900002, 900003, 900004, 900005, 900006, 900007});
+  EngineRequest a = h.request(1, first);
+  a.generationPromptTokens = 7;
+  engine.submit(std::move(a));
+  h.runUntilIdle();
+
+  const auto afterFirst = engine.snapshot();
+  require(afterFirst.replayStatePublications == 1 &&
+              afterFirst.replayStatePublicationFailures == 0 &&
+              afterFirst.checkpointPublications == 0 &&
+              afterFirst.resources.stateCache.entries == 1,
+          "the resident-style first turn did not save its prompt replay state");
+
+  // The second turn replaces the generation prompt with the reply and the
+  // next user message, so its prompt matches the first through the replay
+  // boundary only.
+  std::vector<uint32_t> second = history;
+  for (uint32_t token = 0; token < 60; ++token) second.push_back(700000 + token);
+  second.insert(second.end(), {900001, 900002, 900003, 900004, 900005, 900006, 900007});
+  const auto probe = resources.lookup(second, {});
+  require(probe.resumeBoundary() == kReplayTokens && probe.kvBoundary == kReplayTokens,
+          "the saved prompt state did not cover the second turn's KV match");
+
+  const uint32_t rowsBefore = executor.prefillRows;
+  EngineRequest b = h.request(2, second);
+  b.generationPromptTokens = 7;
+  engine.submit(std::move(b));
+  h.runUntilIdle();
+
+  const auto afterSecond = engine.snapshot();
+  const engine::StartFound &found = events.startsFound.back();
+  require(events.startIds.back() == 2 && events.starts.back() == kReplayTokens &&
+              found.prefixTokens == kReplayTokens && found.stateSource == StateSource::Memory &&
+              found.reuseEnd == ReuseEnd::PrefixEnd && found.reuseEndTokens == kReplayTokens,
+          "the appended prompt did not resume from the saved state");
+  require(executor.restored == kReplayTokens &&
+              executor.prefillRows - rowsBefore == second.size() - kReplayTokens,
+          "the second turn recomputed tokens before its saved state");
+  require(afterSecond.coldMisses == 1 && afterSecond.cacheHits == 1 &&
+              afterSecond.reusedTokens == kReplayTokens &&
+              afterSecond.reuseEnds[static_cast<size_t>(ReuseEnd::KvWithoutState)] == 0 &&
+              afterSecond.failed == 0 && events.failedCount == 0,
+          "the resident-style second turn ended its reuse without a state");
+}
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
@@ -1688,6 +1756,8 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testShortSuffixContinuesCheckpointDraftState", testShortSuffixContinuesCheckpointDraftState},
       {"testDefaultCheckpointRestoresLatestCommittedPrefix", testDefaultCheckpointRestoresLatestCommittedPrefix},
       {"testCheckpointsSkipNearResumeAndReplayBoundaries", testCheckpointsSkipNearResumeAndReplayBoundaries},
+      {"testResidentPathPromptReplayStateResumesNextTurn",
+       testResidentPathPromptReplayStateResumesNextTurn},
   };
   return kTests;
 }

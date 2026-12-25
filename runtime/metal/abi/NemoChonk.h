@@ -41,6 +41,16 @@ typedef struct {
 
 typedef struct {
   uint32_t rows;
+  uint32_t width;
+  float eps;
+} NemoMtpPairParams;
+
+typedef struct {
+  uint32_t groups;
+} NemoArgmaxReduceParams;
+
+typedef struct {
+  uint32_t rows;
   uint32_t hidden_size;
   uint32_t routes_per_row;
   float eps;
@@ -74,6 +84,10 @@ typedef struct {
   uint32_t qkvg_stride;
   uint32_t ba_stride;
   float rms_eps;
+  // > 0: the scan copies the state after each row r < capture_slots into slot
+  // r + capture_base of the snapshot buffers (MTP verification rollback).
+  uint32_t capture_slots;
+  uint32_t capture_base;
 } NemoGdpParams;
 
 typedef struct {
