@@ -35,14 +35,16 @@ void addWideWrite(metal::CommandGraph &graph, const metal::MetalBuffer &streams,
 void addGdpDecodeFused(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, const metal::MetalBuffer &ba,
                        const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
                        const metal::MetalBuffer &normW, const metal::MetalBuffer &convState,
-                       const metal::MetalBuffer &ssmState, const metal::MetalBuffer &out, const NemoGdpParams &params);
+                       const metal::MetalBuffer &ssmState, const metal::MetalBuffer &out, const NemoGdpParams &params,
+                       const metal::MetalBuffer &convSnap, const metal::MetalBuffer &ssmSnap);
 
 void addGdpPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, const metal::MetalBuffer &ba,
                    const metal::MetalBuffer &convW, const metal::MetalBuffer &aLog, const metal::MetalBuffer &dtB,
                    const metal::MetalBuffer &normW, const metal::MetalBuffer &convState,
                    const metal::MetalBuffer &ssmState, const metal::MetalBuffer &convOut,
                    const metal::MetalBuffer &betaBuf, const metal::MetalBuffer &decayBuf,
-                   const metal::MetalBuffer &outF32, const metal::MetalBuffer &outGated, const NemoGdpParams &params);
+                   const metal::MetalBuffer &outF32, const metal::MetalBuffer &outGated, const NemoGdpParams &params,
+                   const metal::MetalBuffer &convSnap, const metal::MetalBuffer &ssmSnap);
 
 void addDsaWriteCache(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &ikRaw,
                       const metal::MetalBuffer &kNormW, const metal::MetalBuffer &kNormB,
@@ -53,6 +55,19 @@ void addDsaWriteCache(metal::CommandGraph &graph, const metal::MetalBuffer &qkv,
 
 void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, const metal::MetalBuffer &weight,
                   const metal::MetalBuffer &bias, const metal::MetalBuffer &out, const NemoNormParams &params);
+
+// RMSNorm over BF16 rows with an FP32 weight vector (nemo_rmsnorm_bf16).
+void addRmsNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, const metal::MetalBuffer &weight,
+                const metal::MetalBuffer &out, const NemoNormParams &params);
+
+// dst[i] += src[i] in BF16 (nemo_bf16_add_inplace), count values.
+void addBf16AddInplace(metal::CommandGraph &graph, const metal::MetalBuffer &dst, const metal::MetalBuffer &src,
+                       uint64_t count);
+
+// dst[r] = [rmsnorm(emb[r], normE) ; rmsnorm(hidden[r], normH)] for the MTP predictor.
+void addMtpPair(metal::CommandGraph &graph, const metal::MetalBuffer &emb, const metal::MetalBuffer &hidden,
+                const metal::MetalBuffer &normE, const metal::MetalBuffer &normH, const metal::MetalBuffer &out,
+                const NemoMtpPairParams &params);
 
 void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
                         const metal::MetalBuffer &ikScales, const metal::MetalBuffer &iw,
@@ -87,6 +102,10 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
 
 void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
                   uint32_t vocab, uint32_t allowMask, uint32_t groups);
+
+// Reduces `groups` NemoArgmaxPartial entries to the winning token id in out[0].
+void addArgmaxReduce(metal::CommandGraph &graph, const metal::MetalBuffer &partials, const metal::MetalBuffer &out,
+                     uint32_t groups);
 
 } // namespace resident
 } // namespace splash::ops

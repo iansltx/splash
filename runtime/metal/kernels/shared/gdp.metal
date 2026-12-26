@@ -10,7 +10,8 @@ kernel void nemo_gdp_conv_silu(device const bfloat *qkvg [[buffer(0)]],
                                device const float *conv_w [[buffer(1)]],
                                device float *conv_state [[buffer(2)]],
                                device float *conv_out [[buffer(3)]],
-                               constant NemoGdpParams &p [[buffer(4)]],
+                               device float *conv_snap [[buffer(4)]],
+                               constant NemoGdpParams &p [[buffer(5)]],
                                uint tid [[thread_position_in_grid]]) {
   const uint c = tid;
   if (c >= p.conv_channels) return;
@@ -27,6 +28,12 @@ kernel void nemo_gdp_conv_silu(device const bfloat *qkvg [[buffer(0)]],
     s0 = s1;
     s1 = s2;
     s2 = x;
+    if (p.capture_slots != 0u && t < p.capture_slots) {
+      device float *snap = conv_snap + ulong(t + p.capture_base) * 3u * C;
+      snap[c] = s0;
+      snap[C + c] = s1;
+      snap[2u * C + c] = s2;
+    }
   }
   conv_state[c] = s0;
   conv_state[C + c] = s1;
@@ -89,7 +96,8 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
                           device const float *decay_in [[buffer(2)]],
                           device float *ssm_state [[buffer(3)]],
                           device float *out_f32 [[buffer(4)]],
-                          constant NemoGdpParams &p [[buffer(5)]],
+                          device float *ssm_snap [[buffer(5)]],
+                          constant NemoGdpParams &p [[buffer(6)]],
                           uint2 group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -176,6 +184,15 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
       if (k_lane == 0u) {
         out_f32[(ulong(t0 + bt) * p.heads + h) * p.val_dim + dv] = res;
       }
+      if (p.capture_slots != 0u && (t0 + bt) < p.capture_slots) {
+        device float4 *snap = reinterpret_cast<device float4 *>(
+            ssm_snap + ulong(t0 + bt + p.capture_base) * (ulong(p.heads) * p.val_dim * p.key_dim) + head_state_off +
+            ulong(dv) * p.key_dim);
+        snap[k_lane * 4u + 0u] = m0;
+        snap[k_lane * 4u + 1u] = m1;
+        snap[k_lane * 4u + 2u] = m2;
+        snap[k_lane * 4u + 3u] = m3;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -200,7 +217,9 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
                                   device float *conv_state [[buffer(6)]],
                                   device float *ssm_state [[buffer(7)]],
                                   device bfloat *dst_bf16 [[buffer(8)]],
-                                  constant NemoGdpParams &p [[buffer(9)]],
+                                  device float *conv_snap [[buffer(9)]],
+                                  device float *ssm_snap [[buffer(10)]],
+                                  constant NemoGdpParams &p [[buffer(11)]],
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -230,6 +249,12 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
     conv_state[c] = s1;
     conv_state[C + c] = s2;
     conv_state[2 * C + c] = x;
+    if (p.capture_slots != 0u) {
+      device float *cs = conv_snap + ulong(p.capture_base) * 3u * C;
+      cs[c] = s1;
+      cs[C + c] = s2;
+      cs[2u * C + c] = x;
+    }
     return sum / (1.0f + exp(-sum));
   };
 
@@ -280,6 +305,10 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
     ls += ((tg_v[1][dv] - simd_sum(dot(ls, k1))) * b1) * k1;
     ls += ((tg_v[2][dv] - simd_sum(dot(ls, k2))) * b2) * k2;
     *reinterpret_cast<device float4 *>(ssm_state + st_off) = ls;
+    if (p.capture_slots != 0u) {
+      *reinterpret_cast<device float4 *>(
+          ssm_snap + ulong(p.capture_base) * (ulong(p.heads) * p.val_dim * p.key_dim) + st_off) = ls;
+    }
 
     const float o = simd_sum(dot(ls, qv));
     if (lane == 0) {

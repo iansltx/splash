@@ -339,6 +339,27 @@ def parse_prefill_bound_scope(value):
     return value
 
 
+def parse_mtp_file(value):
+    """A path to the built-in MTP draft head (GGUF)."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must be the path of an mtp-*.gguf file")
+    return value
+
+
+def parse_mtp_depth(value):
+    """0 or 1: the most tokens the MTP predictor drafts ahead per verify chunk."""
+    try:
+        depth = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number from 0 to 1") from None
+    if not 0 <= depth <= 1:
+        raise argparse.ArgumentTypeError(
+            "must be a whole number from 0 to 1 (depth 2+ verifies 3+ rows at once, "
+            "whose arithmetic can flip a greedy near-tie)"
+        )
+    return depth
+
+
 # What a stop lets the requests the engine runs finish in by default, and at
 # most. Five seconds give a stream 400 to 500 more tokens at four lanes'
 # 80-100 tokens a second (Qwen3.6-35B-A3B on a 48 GB M5 Pro), about 1,000
@@ -1374,6 +1395,40 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--verify-rows"),
     ),
     ServeOption(
+        "--mtp",
+        "requests",
+        dict(
+            type=parse_mtp_file,
+            default=None,
+            metavar="FILE",
+            help="the built-in MTP draft head (GGUF) a NemoChonk resident target "
+            "speculatively drafts with: a local path (default: the single "
+            "mtp-*.gguf beside the model, which pairs on its own; --no-mtp "
+            "turns it off)",
+        ),
+    ),
+    ServeOption(
+        "--no-mtp",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="turn off the built-in MTP speculative decoder (a NemoChonk "
+            "model that pairs an mtp-*.gguf drafts and verifies ahead otherwise)",
+        ),
+    ),
+    ServeOption(
+        "--mtp-depth",
+        "requests",
+        dict(
+            type=parse_mtp_depth,
+            default=None,
+            metavar="ROWS",
+            help="most tokens the MTP predictor drafts ahead per verify chunk, "
+            "0 or 1 (default: SPLASH_NEMO_MTP_DEPTH or 1)",
+        ),
+    ),
+    ServeOption(
         "--allow-idle-sleep",
         "requests",
         dict(
@@ -1437,6 +1492,8 @@ def check_serve_arguments(parser, args):
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
         )
+    if args.mtp is not None and args.no_mtp:
+        parser.error("--mtp names the MTP draft head --no-mtp turns off")
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(
             "--default-reasoning-effort (SPLASH_DEFAULT_REASONING_EFFORT) sets "
@@ -1510,3 +1567,17 @@ def serve_environment(args):
         for option in SERVE_OPTIONS
         if option.secret and getattr(args, option.dest) is not None
     }
+
+
+def engine_environment(args):
+    """What the engine reads from the server's environment: the built-in MTP
+    draft head's switches, which a resident NemoChonk target takes there
+    (runtime/model/NemoChonk.cpp) as the server starts it."""
+    environment = {}
+    if getattr(args, "mtp", None) is not None:
+        environment["SPLASH_NEMO_MTP"] = str(Path(args.mtp).expanduser().resolve())
+    elif getattr(args, "no_mtp", False):
+        environment["SPLASH_NEMO_MTP"] = "0"
+    if getattr(args, "mtp_depth", None) is not None:
+        environment["SPLASH_NEMO_MTP_DEPTH"] = str(args.mtp_depth)
+    return environment

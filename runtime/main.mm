@@ -335,7 +335,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                          resources.maximumMemoryBytes, physical);
   const bool aneEnabled = ResidentModel::aneRequested(resources.aneFfn.enabled);
-  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled);
+  const uint32_t context =
+      core.maxContext ? core.maxContext
+                      : ResidentModel::autoContext(limit, aneEnabled, resources.modelRoot / "target");
   core.maxContext = context;
   core.maxImagePatches = 0;
   logLine("Resident target: context " + std::to_string(context) + " tokens, Neural Engine " +
@@ -349,7 +351,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled);
+    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled) +
+                       ResidentModel::mtpRequiredBytes(resources.modelRoot / "target", context);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled);
     });
@@ -359,6 +362,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     }
   }
   governor.ledger().close(claim);
+  if (target->mtpEnabled())
+    logLine("Built-in MTP draft · depth " + std::to_string(target->mtpMaxDepth()) + " · predictor paired");
+  else
+    logLine("Built-in MTP draft · off");
 
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});

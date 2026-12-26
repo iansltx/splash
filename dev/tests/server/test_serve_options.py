@@ -196,6 +196,20 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--mtp": values(
+        "--mtp",
+        {"mtp-x.gguf": "mtp-x.gguf", "/srv/mtp-x.gguf": "/srv/mtp-x.gguf"},
+        ("", " "),
+    ),
+    "--no-mtp": (
+        [(["--no-mtp"], True)],
+        [["--no-mtp", "--mtp=/srv/mtp-x.gguf"]],
+    ),
+    "--mtp-depth": values(
+        "--mtp-depth",
+        {"0": 0, "1": 1},
+        ("", "-1", "2", "1.5", "many"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {
@@ -565,10 +579,11 @@ class ServeOptionsTests(unittest.TestCase):
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but that options refused together each travel
         # without the other: the effort of every request and the default
-        # effort, and --recalibrate-ane and --disable-ane.
+        # effort, --recalibrate-ane and --disable-ane, and --mtp and --no-mtp.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--mtp"),
+            ("--reasoning-effort", "--recalibrate-ane", "--no-mtp"),
+            ("--reasoning-effort", "--disable-ane", "--mtp"),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)

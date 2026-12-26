@@ -1249,6 +1249,22 @@ Qwen3.6-35B-A3B UD-Q4_K_M. Flint's vocabulary mixes its scripts through all
 its tokens (its first 98,304 hold 98.1% of English text's tokens and 88.5% of
 Russian text's), so its drafts propose from all of them.
 
+### Built-in MTP drafting
+
+A NemoChonk target can draft with its own MTP head: the `mtp-*.gguf` beside it,
+paired without a flag (`--mtp FILE` names another, `--no-mtp` turns drafting off,
+as does `--mtp-depth 0`). The head is one predictor block (block 40) that reads
+the target's readout and the next token's embedding and proposes a token ahead;
+this version drafts at most one token per verify chunk (`--mtp-depth 1`, the
+default). A greedy request drafts a token, verifies it with the target in the
+same chunk, and accepts it when the target's own argmax agrees; a rejected draft
+falls back on the target's token and restores the recurrent state from the
+snapshot taken after the anchor row (a buffer swap at depth one). The two verify
+rows run the decode tile a one-row step runs, so the accepted tokens are the
+target's greedy tokens, identical to `--no-mtp` output. Sampled requests decode
+directly. On NemoChonk-Nano-95B-A7B on an M1 Max, 70% of drafted tokens were
+accepted and greedy decode rose from 38.0 to 45.1 tok/s.
+
 ## Loop adapters
 
 `--loop-adapter FOLDER` runs a looped Qwen4-35B-A3B: an adapter folder of

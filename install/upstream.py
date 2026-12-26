@@ -124,6 +124,15 @@ def companion_named(name):
     )
 
 
+def _mtp_heads(files):
+    """The root mtp-*.gguf companions (built-in MTP draft heads) in `files`."""
+    return sorted(
+        n
+        for n in files
+        if "/" not in n and n.endswith(".gguf") and Path(n).stem.lower().startswith("mtp-")
+    )
+
+
 SPLIT_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 # The folder of the n-gram table a repository stores once for all of its root
@@ -805,7 +814,11 @@ def _tekken_file(files):
 
 
 def _mistral_gguf_files(files):
-    root = sorted(n for n in files if "/" not in n and n.endswith(".gguf"))
+    root = sorted(
+        n
+        for n in files
+        if "/" not in n and n.endswith(".gguf") and not companion_named(n)
+    )
     if root:
         return root
     return sorted(
@@ -845,6 +858,12 @@ def mistral_gguf_target(repo, scratch):
     )
     if "params.json" in repo.files:
         files["target/params.json"] = "params.json"
+    # A built-in MTP draft head (mtp-*.gguf) published beside the target rides
+    # along in target/, where the resident NemoChonk engine pairs it with the
+    # model on its own. It is a companion, not one of the target's shards.
+    files.update(
+        {f"target/{Path(n).name}": n for n in _mtp_heads(repo.files)}
+    )
     return Target("mistral", "none", config, target, family, files)
 
 

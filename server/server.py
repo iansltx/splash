@@ -1567,6 +1567,10 @@ def _start_failed(error):
 
 def main():
     args = parse_args()
+    # The engine inherits the server's environment: the switches its resident
+    # target reads there (the built-in MTP draft head's) are set from the
+    # options the server parsed.
+    os.environ.update(serve_options.engine_environment(args))
     server = None
     runtime = None
     backend = None
