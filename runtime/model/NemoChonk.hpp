@@ -53,7 +53,7 @@ struct NemoChonkConfig final {
 
 struct NemoChonkOptions final {
   uint32_t maxSeqLen = 8192;
-  uint32_t maxChunkRows = 512;
+  uint32_t maxChunkRows = 2048;
   ops::Int8Activations int8Activations = ops::Int8Activations::Off;
   bool aneMixer = true;
   uint32_t aneGdpMoeBlocks = 4;    // 0..4 blocks of [4608, 3072] on GDP+MoE layers (overlapped with Shortcut MoE)
@@ -108,7 +108,7 @@ public:
   static constexpr std::string_view family = "NemoChonk-Nano-95B-A7B";
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
-  static constexpr uint32_t defaultChunkRows = 512;
+  static constexpr uint32_t defaultChunkRows = 2048;
   static constexpr uint32_t kScoreRows = 64;
 
   static constexpr uint32_t pageCount(uint32_t context) noexcept {
